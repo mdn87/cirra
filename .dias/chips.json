@@ -891,7 +891,7 @@
           "entryId": "cirra:retention-and-runner-policy:isolation-and-decisions",
           "at": "2026-11-28T18:01:57.191587Z",
           "kind": "note",
-          "message": "Review V-20261128-6ae00438 was answered at 16:05Z. PR84 is deployed on both hosts; UID961/rootless operation, native credentials, recovery capture and Mac verification passed. PR85 integrates connector draining after five observed 502 samples. No tag, release, deletion or audit waiver performed."
+          "message": "Review V-20261128-6ae00438 answered at 16:05Z. Rootless Linux isolation deployed and verified on both hosts. Permanent deletion remains deferred without authorization."
         }
       ]
     },
@@ -900,7 +900,7 @@
       "chipId": "cirra:v1-release",
       "projectId": "cirra",
       "title": "Publish the verified v1.0.0 release",
-      "summary": "Release decisions are verified and Linux isolation is deployed. Complete the ingress correction, exact candidate artifacts, full/release audits after the UTC quota rollover, and GitHub publication.",
+      "summary": "PR85, rootless isolation, artifacts, and all final audits are verified. Native GitHub evidence is blocked until the lugos-host Glas/BWS runtime credential recovers; v1.0.0 publication follows that evidence.",
       "stage": "blocked",
       "sequence": 20,
       "prereqs": [
@@ -910,7 +910,7 @@
       "confidence": "authoritative",
       "timestamps": {
         "createdAt": "2026-11-28T12:20:45.466660Z",
-        "updatedAt": "2026-11-28T18:01:57.191587Z"
+        "updatedAt": "2026-11-30T07:07:07Z"
       },
       "evidence": [
         {
@@ -923,7 +923,19 @@
           "entryId": "cirra:v1-release:isolation-and-decisions",
           "at": "2026-11-28T18:01:57.191587Z",
           "kind": "note",
-          "message": "Review V-20261128-6ae00438 was answered at 16:05Z. PR84 is deployed on both hosts; UID961/rootless operation, native credentials, recovery capture and Mac verification passed. PR85 integrates connector draining after five observed 502 samples. No tag, release, deletion or audit waiver performed."
+          "message": "Review V-20261128-6ae00438 answered at 16:05Z. PR84 rootless isolation and PR85 ingress draining landed and verified on both hosts alongside tested wheel and sdist artifacts."
+        },
+        {
+          "entryId": "cirra:v1-release:window1-settled",
+          "at": "2026-11-29T00:07:10Z",
+          "kind": "stage-change",
+          "message": "PR85 audit imported and published green (check 141164938370). Full and release audits passed review and wait for the Nov 30 UTC admission window (scheduled for 00:06Z)."
+        },
+        {
+          "entryId": "cirra:v1-release:window2-and-runtime-blocker",
+          "at": "2026-11-30T07:07:07Z",
+          "kind": "stage-change",
+          "message": "Repository full and release audits settled done with no critical or high findings. Native evidence dispatch and reconcile created no provider run; the same credential-aware Glas runtime path failed before Cirra loaded GitHub credentials, including direct Glas validation of the reader-secret reference. No tag or GitHub Release exists."
         }
       ]
     }
