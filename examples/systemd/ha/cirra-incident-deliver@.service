@@ -1,0 +1,29 @@
+[Unit]
+Description=Deliver pending Cirra notifications for %i
+ConditionPathExists=/srv/lugos/state/glas/cirra-health/%i.json
+StartLimitIntervalSec=5min
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+User=cirra-ha
+Group=cirra-ha
+SupplementaryGroups=
+Environment=HOME=/srv/lugos/services/cirra/service-home
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+InaccessiblePaths=/srv/lugos/services/cirra/worker-home /srv/lugos/services/cirra/runtime-home
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+ReadWritePaths=/srv/lugos/state/glas/cirra-health /srv/lugos/state/glas/cirra-health-resolve
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LoadCredentialEncrypted=glas-bws-token:/etc/credstore.encrypted/glas-lugos-host-runtime
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/cirra-ha/incident.pyz deliver %i
+Restart=on-failure
+RestartSec=30s
