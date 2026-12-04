@@ -25,7 +25,11 @@ case "$action" in
         "$(stat -c %g -- "$state")" = "$gid" ]]
     /usr/bin/setpriv --reuid="$uid" --regid="$gid" --init-groups -- \
         /bin/bash "$0" spool "$root" "$version"
-    /usr/bin/systemctl start "cirra-private-backup@$version.service"
+    if [[ -n "${CIRRA_BACKUP_OBSERVER:-}" ]]; then
+        /usr/bin/python3 -I -B /usr/local/libexec/cirra-ha/incident.pyz backup run "$version"
+    else
+        /usr/bin/systemctl start "cirra-private-backup@$version.service"
+    fi
     ;;
   spool)
     [[ "$version" = "${3:?expected generation}" ]]

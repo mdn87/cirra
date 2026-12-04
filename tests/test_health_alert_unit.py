@@ -1,7 +1,10 @@
 import http.client
 import json
+import os
+import runpy
 import shlex
 import subprocess
+import sys
 import threading
 from configparser import ConfigParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -9,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from cirra import health_notify
+from cirra import health_notify, incidents
 
 
 @pytest.fixture
@@ -120,6 +123,41 @@ def test_event_body_uses_the_service_diagnostic_without_systemd_manager_messages
     assert health_notify.journal_detail() == diagnostic
     assert health_notify.journal_detail() == ""
     assert health_notify.journal_detail() == ""
+
+
+def test_legacy_invalid_route_creates_no_pending_marker(unit, monkeypatch):
+    run, marker = unit
+    monkeypatch.setenv("LUGOS_EVENT_AUTH_TOKEN", "fixture")
+    monkeypatch.setenv("LUGOS_EVENT_SCHEME", "invalid")
+    assert run("alert") == 1
+    assert not marker.exists()
+
+
+def test_managed_incident_delivers_the_bundled_contract_to_a_fixture(receiver, tmp_path):
+    statuses, received = receiver
+    installer = Path(__file__).resolve().parents[1] / "scripts/install-incident-wiring.py"
+    archive = tmp_path / "incident.pyz"
+    archive.write_bytes(runpy.run_path(str(installer))["bundle"]())
+    statuses.extend([202, 202])
+    for mode in ("alert", "resolve"):
+        event = incidents.make_event("standby-refresh", mode, "credential setup failed")
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(archive), "post", mode],
+            env=dict(os.environ, LUGOS_EVENT_AUTH_TOKEN="fixture-bearer"),
+            input=json.dumps(event),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0 and not result.stdout and not result.stderr
+    assert [payload["type"].split(".")[-1] for _, _, payload in received] == [
+        "requested",
+        "resolved",
+    ]
+    assert all(auth == "Bearer fixture-bearer" for _, auth, _ in received)
+    assert all(
+        payload["dedupe_key"] == "cirra-standby-refresh-lugos-host" for _, _, payload in received
+    )
 
 
 def test_local_http_requires_an_explicit_transport(monkeypatch):
