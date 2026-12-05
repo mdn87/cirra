@@ -906,17 +906,19 @@
       "chipId": "cirra:v1-release",
       "projectId": "cirra",
       "title": "Publish the verified v1.0.0 release",
-      "summary": "PR85, rootless isolation, artifacts, and all final audits are verified. Native GitHub evidence is blocked until the lugos-host Glas/BWS runtime credential recovers; v1.0.0 publication follows that evidence.",
-      "stage": "blocked",
+      "summary": "Cirra v1.0.0 is published on GitHub. Native release evidence passed and all three downloaded assets matched the approved files.",
+      "stage": "done",
       "sequence": 20,
       "prereqs": [
         "cirra:operational-followup"
       ],
-      "linkedRunIds": [],
+      "linkedRunIds": [
+        "01a243db-6ab4-70e3-a7b4-7a39b19c9eb1"
+      ],
       "confidence": "authoritative",
       "timestamps": {
         "createdAt": "2026-11-28T12:20:45.466660Z",
-        "updatedAt": "2026-11-30T07:07:07Z"
+        "updatedAt": "2026-12-05T01:51:22Z"
       },
       "evidence": [
         {
@@ -941,7 +943,13 @@
           "entryId": "cirra:v1-release:window2-and-runtime-blocker",
           "at": "2026-11-30T07:07:07Z",
           "kind": "stage-change",
-          "message": "Repository full and release audits settled done with no critical or high findings. Native evidence dispatch and reconcile created no provider run; the same credential-aware Glas runtime path failed before Cirra loaded GitHub credentials, including direct Glas validation of the reader-secret reference. No tag or GitHub Release exists."
+          "message": "Full and release audits had zero critical or high findings. The credential check failed before dispatch. No provider run, tag or release existed."
+        },
+        {
+          "entryId": "cirra:v1-release:published",
+          "kind": "stage-change",
+          "at": "2026-12-05T01:51:22Z",
+          "message": "GitHub run 47463800850 passed. The annotated release tag points to the approved commit. The downloaded wheel, source archive and checksum file matched."
         }
       ]
     }

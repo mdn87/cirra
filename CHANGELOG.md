@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0 — release candidate
+## 1.0.0 — 2026-12-05
 
 Cirra coordinates Git-provider evidence, isolated checkout tests, advisory
 reviews, production audits and existing release workflows. Git providers
@@ -24,7 +24,4 @@ retain repository hosting, permissions, CI execution and merge enforcement.
 - Distribute under MIT, including the attributed Lugos validator and catalog.
   Dependencies retain their own licenses.
 
-Distribution is planned through GitHub Release with wheel, source archive
-and `SHA256SUMS`, without PyPI. See [the release decisions](docs/release-acceptance.md)
-for availability limits and publication prerequisites. This candidate does
-not waive release gates or certify unfinished audits.
+The [GitHub release](https://github.com/mdn87/cirra/releases/tag/v1.0.0) includes the wheel, source archive and checksum file. See the [release decisions](docs/release-acceptance.md) for availability limits.
