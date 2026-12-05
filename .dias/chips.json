@@ -863,7 +863,7 @@
       "projectId": "cirra",
       "title": "Choose retention, audit execution and Docker policy",
       "summary": "Session audit runner retained; Linux rootless isolation is deployed. Permanent retention deletion is deferred and has no authorization.",
-      "stage": "blocked",
+      "stage": "done",
       "sequence": 19,
       "prereqs": [
         "cirra:operational-followup"
@@ -872,7 +872,7 @@
       "confidence": "authoritative",
       "timestamps": {
         "createdAt": "2026-11-28T08:05:52.462125Z",
-        "updatedAt": "2026-11-28T18:01:57.191587Z"
+        "updatedAt": "2026-12-05T01:41:10Z"
       },
       "evidence": [
         {
@@ -892,6 +892,12 @@
           "at": "2026-11-28T18:01:57.191587Z",
           "kind": "note",
           "message": "Review V-20261128-6ae00438 answered at 16:05Z. Rootless Linux isolation deployed and verified on both hosts. Permanent deletion remains deferred without authorization."
+        },
+        {
+          "entryId": "cirra:retention-and-runner-policy:policy-confirmed",
+          "at": "2026-12-05T01:41:10Z",
+          "kind": "stage-change",
+          "message": "Tiered retention is preview only. All 25 snapshots were kept. Session audits continue with rootless Linux isolation. Permanent deletion requires separate approval."
         }
       ]
     },
