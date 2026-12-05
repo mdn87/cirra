@@ -20,7 +20,11 @@ def fixture_data():
 
 @pytest.fixture
 def policy_data():
-    return yaml.safe_load((ROOT / "examples/policy.yaml").read_text(encoding="utf-8"))
+    data = yaml.safe_load((ROOT / "examples/policy.yaml").read_text(encoding="utf-8"))
+    # A hosted runner can stall for longer than the example's 10 second claim, which
+    # then expires mid-test. Tests that exercise expiry set their own TTL or clock.
+    data["limits"]["claim_ttl_seconds"] = 120
+    return data
 
 
 @pytest.fixture

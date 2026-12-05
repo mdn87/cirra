@@ -66,11 +66,13 @@ def test_preempted_full_audit_resumes_without_rerunning_completed_domains(world,
     store = Store(world.state)
     queue = AuditQueue(world.state, store)
     repository = audits.select_repository(route.policy)
+    requested_at = time.time()
     full = queue.request(
         audits.audit_identity(route.policy.audit, "full", repository, world.base),
         "repository",
         reason="baseline",
         context={"route": "main", "change": None, "ref": "refs/heads/main"},
+        now=requested_at,
     )
     # The pull request arrives while the full audit is underway.
     queue.request(
@@ -79,7 +81,17 @@ def test_preempted_full_audit_resumes_without_rerunning_completed_domains(world,
         reason="change",
         debounce_seconds=1.0,
         context={"route": "main", "change": 7, "ref": "refs/pull/7/head"},
+        now=requested_at,
     )
+    # Pick the first job as of the requests, so a slow runner that takes over a second
+    # to get here cannot start the pull request first. Preemption still uses real time.
+    next_job = queue.next_job
+
+    def first_pick(maximum, now=None):
+        queue.next_job = next_job
+        return next_job(maximum, requested_at)
+
+    queue.next_job = first_pick
     first = audit_once(queue, store, 20, runner)
     assert first["id"] == full["job_id"]
     assert first["state"] == "queued" and first["preemptions"] == 1, first
