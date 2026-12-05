@@ -900,7 +900,7 @@
       "chipId": "cirra:v1-release",
       "projectId": "cirra",
       "title": "Publish the verified v1.0.0 release",
-      "summary": "PR85, rootless isolation, artifacts, and all final audits are verified. Native GitHub evidence is blocked until the lugos-host Glas/BWS runtime credential recovers; v1.0.0 publication follows that evidence.",
+      "summary": "PR85, rootless isolation, artifacts and final audits verified. Native GitHub evidence awaits lugos-host Glas/BWS credential recovery before v1.0.0 publication.",
       "stage": "blocked",
       "sequence": 20,
       "prereqs": [
@@ -935,7 +935,7 @@
           "entryId": "cirra:v1-release:window2-and-runtime-blocker",
           "at": "2026-11-30T07:07:07Z",
           "kind": "stage-change",
-          "message": "Repository full and release audits settled done with no critical or high findings. Native evidence dispatch and reconcile created no provider run; the same credential-aware Glas runtime path failed before Cirra loaded GitHub credentials, including direct Glas validation of the reader-secret reference. No tag or GitHub Release exists."
+          "message": "Full/release audits: 0 critical/high. Dispatch/reconcile: no provider run. Direct Glas reader-secret check failed before Cirra loaded GitHub credentials. No tag or GitHub Release."
         }
       ]
     }
