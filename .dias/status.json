@@ -2,19 +2,19 @@
   "schemaVersion": 1,
   "projectId": "cirra",
   "projectLabel": "Cirra",
-  "assessmentState": "watchlist",
+  "assessmentState": "scored",
   "assessmentScope": "current-milestone",
-  "percentComplete": null,
+  "percentComplete": 100,
   "milestonePhase": "closeout",
   "portfolioGroup": "developer-tools",
   "displayPriority": 500,
-  "assessedAt": "2026-11-30T07:07:07Z",
+  "assessedAt": "2026-12-05T01:51:22Z",
   "confidence": "authoritative",
-  "currentMilestone": "Rootless Linux production, PR85 ingress draining, verified v1.0.0 artifacts, and all final audit gates are complete.",
-  "remainingSummary": "Native release evidence and GitHub v1.0.0 publication are waiting for recovery of the lugos-host Glas/BWS runtime credential. The credential-aware dispatch and read-only secret-reference check both failed before GitHub access; no tag, provider run, or release exists.",
-  "nextChipId": "cirra:v1-release",
+  "currentMilestone": "Cirra v1.0.0 is published on GitHub with verified release assets.",
+  "remainingSummary": "Publication and asset verification are complete.",
+  "nextChipId": null,
   "source": {
-    "label": "Verified PR84/PR85 deployment, tested v1.0.0 artifacts, completed full/release audits, and credential-runtime diagnosis",
-    "updatedAt": "2026-11-30"
+    "label": "GitHub release, annotated tag, successful native workflow and downloaded asset checksums",
+    "updatedAt": "2026-12-05"
   }
 }
