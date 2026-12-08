@@ -862,8 +862,8 @@
       "chipId": "cirra:retention-and-runner-policy",
       "projectId": "cirra",
       "title": "Choose retention, audit execution and Docker policy",
-      "summary": "Retention preview preserves referenced and unproved copies; no deletion was performed. The session runner remains; Docker release-risk acceptance awaits verified review.",
-      "stage": "blocked",
+      "summary": "Session audit runner retained; Linux rootless isolation is deployed. Permanent retention deletion is deferred and has no authorization.",
+      "stage": "done",
       "sequence": 19,
       "prereqs": [
         "cirra:operational-followup"
@@ -872,7 +872,7 @@
       "confidence": "authoritative",
       "timestamps": {
         "createdAt": "2026-11-28T08:05:52.462125Z",
-        "updatedAt": "2026-11-28T12:20:45.466660Z"
+        "updatedAt": "2026-12-05T01:41:10Z"
       },
       "evidence": [
         {
@@ -886,6 +886,18 @@
           "at": "2026-11-28T12:20:45.466660Z",
           "kind": "note",
           "message": "Preview retained all 25 snapshots. Legacy entry points were archived. Docker release-risk acceptance awaits review V-20261128-6ae00438."
+        },
+        {
+          "entryId": "cirra:retention-and-runner-policy:isolation-and-decisions",
+          "at": "2026-11-28T18:01:57.191587Z",
+          "kind": "note",
+          "message": "Review V-20261128-6ae00438 answered at 16:05Z. Rootless Linux isolation deployed and verified on both hosts. Permanent deletion remains deferred without authorization."
+        },
+        {
+          "entryId": "cirra:retention-and-runner-policy:policy-confirmed",
+          "at": "2026-12-05T01:41:10Z",
+          "kind": "stage-change",
+          "message": "Tiered retention is preview only. All 25 snapshots were kept. Session audits continue with rootless Linux isolation. Permanent deletion requires separate approval."
         }
       ]
     },
@@ -894,17 +906,19 @@
       "chipId": "cirra:v1-release",
       "projectId": "cirra",
       "title": "Publish the verified v1.0.0 release",
-      "summary": "Resolve three release decisions, freeze one candidate, complete full and release audits, verify artifacts and publish. Daily audit admission remains enforced.",
-      "stage": "blocked",
+      "summary": "Cirra v1.0.0 is published on GitHub. Native release evidence passed and all three downloaded assets matched the approved files.",
+      "stage": "done",
       "sequence": 20,
       "prereqs": [
         "cirra:operational-followup"
       ],
-      "linkedRunIds": [],
+      "linkedRunIds": [
+        "dias:codex-hook:e647788ecadf8512c4e4c82738b9e5b436a4b5364a92b44c428bab8991ac1f97"
+      ],
       "confidence": "authoritative",
       "timestamps": {
         "createdAt": "2026-11-28T12:20:45.466660Z",
-        "updatedAt": "2026-11-28T12:20:45.466660Z"
+        "updatedAt": "2026-12-05T01:51:22Z"
       },
       "evidence": [
         {
@@ -912,6 +926,30 @@
           "at": "2026-11-28T12:20:45.466660Z",
           "kind": "created",
           "message": "Finite release plan and concrete license/metadata/notes are prepared. Review V-20261128-6ae00438 holds three decisions; the Nov 28 audit ledger is 10/10."
+        },
+        {
+          "entryId": "cirra:v1-release:isolation-and-decisions",
+          "at": "2026-11-28T18:01:57.191587Z",
+          "kind": "note",
+          "message": "Review V-20261128-6ae00438 answered at 16:05Z. PR84 rootless isolation and PR85 ingress draining landed and verified on both hosts alongside tested wheel and sdist artifacts."
+        },
+        {
+          "entryId": "cirra:v1-release:window1-settled",
+          "at": "2026-11-29T00:07:10Z",
+          "kind": "stage-change",
+          "message": "PR85 audit imported and published green (check 141164938370). Full and release audits passed review and wait for the Nov 30 UTC admission window (scheduled for 00:06Z)."
+        },
+        {
+          "entryId": "cirra:v1-release:window2-and-runtime-blocker",
+          "at": "2026-11-30T07:07:07Z",
+          "kind": "stage-change",
+          "message": "Full and release audits had zero critical or high findings. The credential check failed before dispatch. No provider run, tag or release existed."
+        },
+        {
+          "entryId": "cirra:v1-release:published",
+          "kind": "stage-change",
+          "at": "2026-12-05T01:51:22Z",
+          "message": "GitHub run 47463800850 passed. The annotated release tag points to the approved commit. The downloaded wheel, source archive and checksum file matched."
         }
       ]
     }

@@ -41,6 +41,32 @@ existing policy keys and daily counters are never reset.
 
 ## Roll out with one healthy origin
 
+### Native Linux stop and restart
+
+Install `scripts/drain-systemd-worker.py` as the root-owned, mode-0644 file
+`/usr/local/libexec/cirra-ha/drain-worker.py`, and install
+`examples/systemd/ha/cirra-ha-worker.service.d/90-graceful-stop.conf` in the
+matching `/etc/systemd/system/` drop-in directory. Run `systemctl daemon-reload`;
+the next stop uses the helper without restarting the running worker. Keep the
+helper outside release directories so an application rollback retains it.
+
+The Glas launcher is the service's main PID. Without the stop helper, systemd
+sends SIGTERM to both the Cirra worker and its observer subprocess. An interrupted
+observer consumes a retry and repeated stops can leave a branch job in
+`attention`, making `cirra-health.service` fail even after later work succeeds.
+
+The helper verifies the heartbeat's invocation, cgroup and worker command,
+pins the worker with a Linux pidfd, and signals only that worker. It waits up to
+20 minutes for the current pass to finish before systemd performs process-group
+cleanup. The unit's stop timeout is 21 minutes. A failed identity check or expired
+drain deadline is logged and falls back to systemd's normal stop cleanup; inspect
+the job before retrying. This does not suppress health failures or reset retries.
+
+Use the coordinated procedure below for maintenance and recovery: pause the Mac
+standby first to prevent an unintended authority transfer while Linux is stopped.
+
+### Coordinated release sequence
+
 First verify a fresh recoverable backup and that Linux holds authority. If the
 Mac is active, use the existing coordinated handback procedure first. Stop the
 Mac standby, then drain Linux; webhook receivers remain running:
@@ -53,7 +79,15 @@ python scripts/deploy-ha.py activate --host lugos-host --sha <40-character-sha>
 ```
 
 Each activation verifies the other origin's health and that both workers are
-paused. It waits for scheduled backup/refresh work to finish, pauses their
+paused. When the dedicated Cirra tunnel connector is installed, it also checks
+that both connectors are ready on the same tunnel. It gracefully stops this
+host's connector while its receiver is still serving, switches the receiver,
+then rejoins the connector and verifies readiness. Rollback uses the same
+sequence. If the origin cannot recover, its connector stays disconnected so
+traffic can use the healthy peer. The unrelated shared Cloudflare service is
+never stopped.
+
+It waits for scheduled backup/refresh work to finish, pauses their
 schedulers during the switch, then restores the schedules. A host-local lock
 rejects concurrent operators. The saved transaction contains the exact previous
 files and pointer, and remains private on that host. Startup failure restores
