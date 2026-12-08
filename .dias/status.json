@@ -2,19 +2,19 @@
   "schemaVersion": 1,
   "projectId": "cirra",
   "projectLabel": "Cirra",
-  "assessmentState": "watchlist",
+  "assessmentState": "scored",
   "assessmentScope": "current-milestone",
-  "percentComplete": null,
+  "percentComplete": 100,
   "milestonePhase": "closeout",
   "portfolioGroup": "developer-tools",
   "displayPriority": 500,
-  "assessedAt": "2026-11-28T12:20:45.466660Z",
+  "assessedAt": "2026-12-05T01:51:22Z",
   "confidence": "authoritative",
-  "currentMilestone": "Operational release safeguards are deployed and verified on both data hosts.",
-  "remainingSummary": "Three verified release decisions, then one frozen candidate with full/release audits, final artifact checks and GitHub publication. Audit admission resumes at the UTC day boundary; destructive cleanup remains deferred.",
-  "nextChipId": "cirra:v1-release",
+  "currentMilestone": "Cirra v1.0.0 is published on GitHub with verified release assets.",
+  "remainingSummary": "Publication and asset verification are complete.",
+  "nextChipId": null,
   "source": {
-    "label": "PRs 77\u201379, native authentication/monitoring/recovery proof and the finite release review",
-    "updatedAt": "2026-11-28"
+    "label": "GitHub release, annotated tag, successful native workflow and downloaded asset checksums",
+    "updatedAt": "2026-12-05"
   }
 }
