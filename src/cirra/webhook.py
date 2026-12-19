@@ -12,7 +12,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from cirra import events
+from cirra import events, traffic
 from cirra.domain import CirraError, DeliveryConflict, canonical, utc_now
 from cirra.job_queue import Queue
 from cirra.locking import change_lock
@@ -90,6 +90,16 @@ class WebhookServer(ThreadingHTTPServer):
             raise CirraError("webhook listener must bind to 127.0.0.1 behind an HTTPS proxy")
         self.config, self.queue = config, Queue(directory, config.max_jobs)
         self.shared_inbox = connect(config, directory, credential)
+        self.observations = None
+        self.flush = None
+        if self.shared_inbox is not None:
+            policy = config.coordination
+            self.origin = int(policy.node == policy.standby_node)
+            self.route_ids = {
+                "/hooks/" + name: self.shared_inbox.route_id(route)[:16]
+                for name, route in config.routes.items()
+            }
+            self.observations = traffic.Windows(traffic.STEP, traffic.MAX_ROWS)
         self.selector, self.credential = Path(directory).absolute(), credential
         self.selection_lock = threading.Lock()
         self.secrets = {name: credential(route.secret_env) for name, route in config.routes.items()}
@@ -112,6 +122,19 @@ class WebhookServer(ThreadingHTTPServer):
 
     def enqueue(self, route, hint):
         return self.intake().enqueue(route, hint)
+
+    def service_actions(self):
+        # Never queue background work behind a stalled voter or delay a response.
+        batch = self.observations and self.observations.close()
+        if batch and not (self.flush and self.flush.is_alive()):
+            self.flush = threading.Thread(target=self.publish_traffic, args=batch, daemon=True)
+            self.flush.start()
+
+    def publish_traffic(self, slot, rows):
+        try:
+            traffic.publish(self.shared_inbox.quorum, self.origin, slot, rows)
+        except Exception:
+            log_line({"event": "webhook_metrics_gap", "level": "warning", "slot": slot})
 
     def check_local_admission(self):
         """Probe local storage and the bounded slot census without admitting a job."""
@@ -192,10 +215,22 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
         if self.response_status is not None or self.admission is not None:
+            context = self.request_context()
+            if self.admission is not None and self.server.observations:
+                ok = self.response_status == 202 and self.admission in ("accepted", "duplicate")
+                context["route_id"] = self.server.route_ids[context["path"]]
+                self.server.observations.record(
+                    (
+                        self.request_id,
+                        context["route_id"],
+                        int(ok),
+                        min(999999, round(context["duration_ms"])),
+                    )
+                )
             log_line(
                 {
                     "event": "webhook_request",
-                    **self.request_context(),
+                    **context,
                     "status": self.response_status,
                 }
             )
@@ -219,7 +254,7 @@ class Handler(BaseHTTPRequestHandler):
             "method": self.command
             if getattr(self, "command", None) in ("GET", "POST")
             else "(other)",
-            "path": path if known or path == "/healthz" else "(other)",
+            "path": path if known or path in ("/healthz", "/livez") else "(other)",
             "duration_ms": round((time.monotonic() - self.started) * 1000, 2),
             "delivery": delivery
             if delivery and re.fullmatch(r"[A-Za-z0-9-]{1,64}", delivery)
@@ -261,10 +296,12 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def do_GET(self):
+        if self.path == "/livez":
+            return self.respond(200, {"status": "ok"})
         if self.path == "/healthz":
             try:
                 if self.server.shared_inbox is not None:
-                    self.server.intake().check()
+                    self.server.intake().check_admission()
                 else:
                     self.server.check_local_admission()
             except (CirraError, OSError):

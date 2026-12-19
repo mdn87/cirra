@@ -33,6 +33,8 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+# The isolated checkout has a bounded /tmp. Keep failing fixtures for diagnosis.
+tmp_path_retention_policy = "failed"
 
 [tool.ruff]
 target-version = "py311"

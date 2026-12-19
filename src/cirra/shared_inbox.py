@@ -86,6 +86,20 @@ class SharedInbox:
         if self.quorum.get(CONFIG) != self.policy:
             raise QuorumUnavailable("shared intake has not been initialized with this policy")
 
+    def _admission_count(self):
+        """Read the same bounded counter for readiness and new admissions."""
+        count = self.quorum.get(COUNT)
+        if not isinstance(count, str) or not re.fullmatch(r"0|[1-9][0-9]{0,5}", count):
+            raise QuorumUnavailable("shared intake counter needs reconciliation")
+        if int(count) >= self.queue.maximum:
+            raise QuorumUnavailable("shared queue is full")
+        return count
+
+    def check_admission(self):
+        # Workers must still check policy and settle work when capacity is exhausted.
+        self.check()
+        self._admission_count()
+
     def enqueue(self, route, hint):
         try:
             result = self.admit(route, hint)
@@ -160,11 +174,7 @@ class SharedInbox:
                 if self.quorum.compare(checks, puts):
                     return {"job_id": identifier, "duplicate": True}
                 continue
-            count = self.quorum.get(COUNT)
-            if count is None or not count.isdecimal():
-                raise QuorumUnavailable("shared intake counter needs reconciliation")
-            if int(count) >= self.queue.maximum:
-                raise QuorumUnavailable("shared queue is full")
+            count = self._admission_count()
             checks.update(
                 {
                     COUNT: count,

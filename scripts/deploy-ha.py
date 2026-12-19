@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -474,9 +475,18 @@ class Controller:
         while time.monotonic() < deadline:
             try:
                 for port in [18796] if self.p.mac else [18796, 8797]:
-                    with urllib.request.urlopen(
-                        f"http://127.0.0.1:{port}/healthz", timeout=3
-                    ) as response:
+                    # Paused workers cannot drain a full queue. Probe receiver liveness
+                    # during a switch. Older installations only expose /healthz.
+                    base = f"http://127.0.0.1:{port}"
+                    try:
+                        path = "/livez" if port == 18796 else "/healthz"
+                        probe = urllib.request.urlopen(base + path, timeout=3)
+                    except urllib.error.HTTPError as exc:
+                        exc.close()
+                        if port != 18796 or exc.code != 404:
+                            raise
+                        probe = urllib.request.urlopen(base + "/healthz", timeout=3)
+                    with probe as response:
                         if response.status != 200:
                             raise ValueError("receiver is not healthy")
                 return

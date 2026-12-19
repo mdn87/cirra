@@ -56,6 +56,40 @@ For the optional reader, grant only traversal on `/srv/lugos/state/cirra-ha` and
 
 Verify the generated units with `systemd-analyze verify` and reload the manager. Enable `cirra-private-backup.timer` and `cirra-standby-refresh.timer` for the coordinated roots. Verify a new off-host restore receipt from the authoritative host before retiring its old backup schedule. During the first switch or a later binary rollout, keep one **independently reachable, healthy public origin** accepting deliveries throughout each local service restart. Verify the actual webhook route reaches the surviving origin first. [Enrollment and origin checks](coordinated-service.md)
 
+### Rebuild the Linux backup adapter
+
+On a clean dedicated-worker host, provision the scoped SSH configuration,
+repository settings, approval and encrypted witness through the host credential
+manager first. Keep the existing backup timers disabled until the selected
+version and its private transfer directory are ready. Use the same enrolled
+witness. Generating a new one would invalidate historical evidence.
+
+The base backup unit still requires `cirra-backup-witness.socket`. Keep the
+[witness socket and service](state-recovery.md) installed even when the
+encrypted credential supplies the witness. The unit instance is `seed` for
+the initial state or the 64-character hexadecimal version after a restore.
+`CIRRA_LOCAL_DATA_HOST` always requires the enrolled host's 64-character digest.
+
+From the verified release checkout, after installing the base unit, managed
+runtime and dedicated-account overrides, install the following as root.
+
+```sh
+install -D -o root -g root -m 0555 scripts/run-coordinated-backup.py /usr/local/libexec/cirra-ha/run-coordinated-backup.py
+unit=cirra-private-backup@.service.d
+for name in 85-local-encrypted-witness.conf 90-private-file-contract.conf; do
+    install -D -o root -g root -m 0644 "examples/systemd/ha/$unit/$name" "/etc/systemd/system/$unit/$name"
+done
+systemd-analyze verify cirra-backup-witness.socket cirra-private-backup@seed.service
+systemctl daemon-reload
+```
+
+Run `python -m pytest -q tests/test_private_transfer.py -k clean_backup_adapter`
+on Linux to rehearse capture and restore for both state versions with synthetic
+credentials and simulated repository transport. Inspect the effective unit for
+the dedicated user, private temporary directory and three credential bindings.
+After enabling the timer, confirm the worker records a verified off-host restore
+and the standby can fetch it. Never install the synthetic state.
+
 ## macOS jobs
 
 Use a host-local release, Python and Glas installation so all three stay available after losing the primary. Prepare private configuration, separate Glas homes, logs and enrolled state before loading these jobs. The renderer takes absolute paths. Its output contains paths and role names. The two BWS manifests contain the actual reference bindings.

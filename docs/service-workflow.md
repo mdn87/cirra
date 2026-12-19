@@ -462,8 +462,16 @@ a reason. Policy changes also stop old queued jobs for inspection.
 Defaults permit three attempts per job and 30 admitted job attempts per UTC day.
 Retry delays increase exponentially from `retry_seconds` to `max_retry_seconds`
 (one hour by default). When GitHub or GitLab supplies a later reset time, the
-worker waits until that time. A quota refusal before execution returns the
-job's daily admission.
+worker waits until that time. A confirmed reader refusal before execution
+returns the daily admission and leaves charged attempts unchanged. The
+worker counts consecutive quota and transient read failures separately.
+It backs off with jitter, starting at `retry_seconds` for quota failures or
+at least 60 seconds for read outages, subject to the local cap. A provider's
+later reset still takes precedence. The sixth consecutive failure moves the
+job to `attention`. Permission and identity errors require immediate attention.
+`cirra jobs` shows `preflight_failures` and the job's earliest retry time
+(`not_before`, Unix seconds). A shared reader cooldown can delay it further.
+Execution or an explicit requeue resets the consecutive count.
 Anonymous collection allows 60 reads an hour, so configure a read-only reader
 token for sustained traffic. `reconcile_seconds` defaults to zero (disabled).
 Polling queues each open PR head once; a head that another job already tested,

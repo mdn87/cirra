@@ -14,7 +14,7 @@ and `cirra-ha-webhook.service`; the original worker remains fenced. Use the
 
 | Indicator | Calculation | Objective |
 | --- | --- | --- |
-| Webhook queue admission | Successful new submissions plus acknowledged duplicates divided by all eligible submissions in the UTC day. Use the webhook journal for the complete indicator. | At least 99%. |
+| Webhook queue admission | Successful new submissions plus acknowledged duplicates divided by eligible submissions across both receivers in the same UTC day. Use `webhook_traffic.previous_day` in the scheduled report. | At least 99%. |
 | Useful result within 30 minutes | Accepted webhook changes reaching `done` within 30 minutes divided by accepted changes at least 30 minutes old, accepted in the trailing 24 hours. See `eligible_webhooks_24h`, `completed_within_30m`, and `on_time_percent`. | At least 95%. |
 
 These objectives allow up to 1% of eligible submissions to be refused and up to
@@ -28,8 +28,8 @@ Admission counts authenticated requests for an enabled event from a trusted auth
 that reached the queue. The journal records `admission` as `accepted`, `duplicate`
 or `refused`, including eligible submissions that encountered a lock or storage
 failure. Count HTTP 202 with an accepted or duplicate outcome in the numerator.
-The `admissions_today` and `acceptance_percent_today` metrics give the durable
-queue's counts for new submissions, duplicates and capacity refusals. Authentication
+The local `admissions_today` and `acceptance_percent_today` metrics diagnose the
+durable queue's new submissions, duplicates and capacity refusals. Authentication
 failures, conflicting delivery identities, ignored events and reads are outside
 the objective. Inspect the proxy separately for connections lost before the
 receiver can classify a request.
@@ -41,14 +41,45 @@ An empty denominator produces JSON `null`. Counts of arrivals
 and completions over the last 24 hours reveal volume and changes in throughput.
 Rerunning a terminal delivery explicitly updates its current completion record.
 
-This command calculates admission from the current UTC day's webhook journal on the host.
+## Scheduled traffic report
+
+The five-minute health services on Linux and Mac run `scripts/report-health.py`
+with the HA service config. Read their private JSON in the Linux journal or
+`~/Library/Logs/cirra-health.log` on the Mac. For example, on Linux run
 
 ```sh
-journalctl -u cirra-ha-webhook.service --since "$(date -u +%F) 00:00:00 UTC" -o cat |
-  jq -Rn '[inputs | fromjson? | select(.event == "webhook_request" and .admission != null)] |
-    if length == 0 then null else
-      100 * (map(select(.status == 202 and (.admission == "accepted" or .admission == "duplicate"))) | length) / length end'
+journalctl -u cirra-health.service --since '20 minutes ago' -o cat |
+  jq -Rc 'fromjson? | select(.host_heartbeat) | {warnings,problems,webhook_traffic,audit_read_latency}' |
+  tail -n 1
 ```
+
+Both receivers publish completed five-minute UTC intervals, including empty
+ones. The report waits one minute after each boundary. It uses the same start
+(inclusive) and end (exclusive) on both hosts for `previous_day` and `today`
+and counts each request ID once per window. A separate retry gets its own ID.
+`missing_intervals` lists the preferred and standby gaps, in that order.
+A gap or an empty denominator gives `percent: null`. Only a complete previous
+day with traffic can demonstrate compliance. The current day is provisional.
+
+The receivers use 48 rotating hourly quorum keys per origin under `traffic/v1/`.
+The keys hold only interval numbers, random request IDs, opaque route IDs,
+success flags and durations. They roll over on reuse. A receiver skips its
+partial startup interval. A missed write or more than 192 observations per
+origin per hour leaves an explicit gap in the report. Investigate
+`webhook_metrics_incomplete` or `webhook_metrics_unavailable` using both receiver
+logs, voter connectivity and the proxy. Compare the same UTC window on both
+hosts and deduplicate `webhook_request` records by `request_id`.
+
+The active worker's report raises `webhook_p99` above 2 seconds. The preferred
+Linux host raises `audit_read_p99` above 1 second. Each requires the same route
+to exceed its threshold in **both** previous complete UTC hours with at least
+100 samples in each hour. Check `webhook_traffic.hours` and the Linux reader's
+`audit_read_latency` log entries for sample counts and p99 in milliseconds.
+Match each opaque route to `route_id` in the private receiver journal.
+The reader tracks authenticated reads locally, skips the partial startup hour
+and flags overflow above 10,000 reads per hour. Missing metrics warn without
+failing a heartbeat. Check affected routes and restore service before resuming
+routine releases.
 
 The worker publishes the configured slot limit with its heartbeat. Admission
 reclaims completed work under pressure. Unresolved jobs requiring attention and
@@ -123,6 +154,38 @@ backup. Current receipts and
 compact delivery and completed-payload keys stay on the service volume for
 the lifetime of the installation. Restore these from the same backup as the
 worker state after disk recovery.
+
+### Capacity planning for lifetime evidence
+
+Each `cirra health` sample includes `storage_metrics` with the observation time,
+volume size, free space, reserve, and SQLite database and write-ahead log sizes
+in bytes. Missing files count as zero. A null size means it could not be read.
+The routine timer avoids scanning lifetime records.
+
+Weekly and before adding routes, run
+`cirra health --state-dir "$STATE" --measure-storage` on the authority. Save
+the `storage_metrics` object privately outside the replicated state with the
+host and date. Its `retained` groups report counts and logical bytes for
+delivery and completion keys, latest audit markers, current receipts,
+observer logs and saved review and audit reports. A null `retained` with a
+`storage` warning means the scan failed or ran out of time. Repeat off peak.
+Compare complete samples from the same volume. Check `df -i "$STATE"` for
+inode pressure and `du -sk "$STATE/"` for actual allocated space, including
+history. The report bodies are already part of SQLite.
+
+Estimate daily growth from the larger of the past week's and past month's
+increase in allocated space divided by elapsed days. Also track any faster
+decline in volume free space. Subtract the reserve and space needed for
+[backup and restore scratch](private-state-transfer.md) on that volume from
+free bytes, then divide by the higher positive daily rate. Forecast inode
+exhaustion separately from remaining inodes and daily file growth. A flat
+sample supplies no exhaustion date. If either estimate falls below 90 days,
+plan extra capacity on both hosts and backup storage, verify a full restore,
+and review the transfer manifest against its 64 MiB limit. Add space before
+the reserve is reached. Keep replay markers, receipts, logs and reports intact.
+Only the eligible history described below can move to cold storage.
+
+### Cold evidence
 
 During a monthly maintenance window, use the existing protected backup storage
 or an operator-selected encrypted volume with adequate space for cold evidence.

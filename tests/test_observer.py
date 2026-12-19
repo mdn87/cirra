@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 
@@ -214,6 +215,19 @@ def test_interrupted_execution_does_not_fabricate_attestation(
     assert receipt.exists() and publisher.items[0]["conclusion"] == "failure"
 
 
+def test_private_log_merges_both_streams_under_one_limit(tmp_path):
+    argv = [
+        sys.executable,
+        "-c",
+        "import os; os.write(1, b'out'); os.write(2, b'private error')",
+    ]
+    assert run_control(argv, tmp_path) == b"out"
+    assert run_control(argv, tmp_path, include_stderr=True, maximum=16) == b"outprivate error"
+    with pytest.raises(CirraError, match="output") as error:
+        run_control(argv, tmp_path, include_stderr=True, maximum=15)
+    assert "private error" not in str(error.value)
+
+
 @pytest.mark.parametrize(
     "platform,context,staged",
     [
@@ -240,6 +254,10 @@ def test_docker_launch_isolated_and_pinned(
         assert argv[1:3] == ["--context", observer_policy["docker_context"]]
         argv = [argv[0], *argv[3:]]
         calls.append(argv)
+        assert kwargs.get("include_stderr", False) is (argv[1] == "logs")
+        if argv[1] == "logs":
+            assert kwargs["maximum"] == 131072
+            return b"private test failure\n"
         if argv[1] == "context":
             return b'"unix:///var/run/docker.sock"'
         if argv[1] == "info":
@@ -292,7 +310,12 @@ def test_docker_launch_isolated_and_pinned(
     assert not any("docker.sock" in arg or ".env" in arg for arg in create)
     assert result["exit_code"] == 0 and calls[-1][1:3] == ["rm", "--force"]
     assert Path(result["log_path"]) == tmp_path / "container.log"
-    assert Path(result["log_path"]).is_file()
+    log = Path(result["log_path"])
+    assert log.read_bytes() == b"private test failure\n"
+    assert result["log_sha256"] == hashlib.sha256(log.read_bytes()).hexdigest()
+    assert "private test failure" not in str(result)
+    if os.name != "nt":
+        assert log.stat().st_mode & 0o777 == 0o600
     if staged:
         assert not list(work.iterdir()) and not (tmp_path / "input").exists()
 

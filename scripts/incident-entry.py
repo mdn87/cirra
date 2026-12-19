@@ -13,7 +13,7 @@ def main(args):
         return 0
     if args[:1] == ["backup"]:
         return backup_observation.main(args[1:])
-    if len(args) == 2 and args[0] in {"alert", "resolve", "deliver"}:
+    if len(args) == 2 and args[0] in {"alert", "resolve", "deliver", "replay", "status"}:
         return incidents.main()
     if len(args) == 2 and args[0] == "post" and args[1] in {"alert", "resolve"}:
         event = json.loads(sys.stdin.buffer.read(8193))
@@ -24,7 +24,10 @@ def main(args):
             or event.get("dedupe_key") not in {f"cirra-{s}-lugos-host" for s in incidents.UNITS}
         ):
             raise ValueError("invalid managed incident")
-        health_notify.post_event(event, os.environ.get("LUGOS_EVENT_AUTH_TOKEN"))
+        try:
+            health_notify.post_event(event, os.environ.get("LUGOS_EVENT_AUTH_TOKEN"))
+        except health_notify.PermanentRejection:
+            return incidents.QUARANTINE_EXIT
         return 0
     return 2
 

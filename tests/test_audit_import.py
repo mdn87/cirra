@@ -226,6 +226,29 @@ def test_version_one_state_gains_the_audit_table(tmp_path, monkeypatch):
         assert connection.execute("SELECT COUNT(*) FROM audits").fetchone()[0] == 0
 
 
+def test_latest_report_uses_run_sequence_index_on_existing_store(tmp_path):
+    db = Store(tmp_path)
+    with db.transaction() as conn:
+        conn.execute("DROP INDEX reports_by_run")
+        for n in range(2):
+            conn.execute(
+                "INSERT INTO attempts VALUES "
+                "(?, 'change', ?, 1, 'done', '{}', NULL, NULL, NULL, 1)",
+                (str(n), str(n)),
+            )
+        conn.executemany(
+            "INSERT INTO reports(run_id, report_digest, body) VALUES (?, ?, ?)",
+            [(str(n % 2), str(n), json.dumps(n)) for n in range(40)],
+        )
+    assert Store(tmp_path, readonly=True).latest_report("0") == 38
+    reopened = Store(tmp_path)
+    assert reopened.latest_report("0") == 38 and reopened.latest_report("1") == 39
+    with reopened.connection() as conn:
+        plan = [r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + store.LATEST_REPORT, ("0",))]
+        assert len(plan) == 1 and "SEARCH reports USING INDEX reports_by_run" in plan[0]
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
 def test_existing_state_gains_an_index_with_the_same_baseline_and_tie_order(tmp_path):
     state = Store(tmp_path)
     with state.transaction() as connection:

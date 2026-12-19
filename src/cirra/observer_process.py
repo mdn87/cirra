@@ -13,14 +13,18 @@ def control_environment():
     return {key: value for key, value in os.environ.items() if key.upper() in ENVIRONMENT}
 
 
-def run_control(argv, directory, *, timeout=60, maximum=1024 * 1024, data=b"", env=None):
+def run_control(
+    argv, directory, *, timeout=60, maximum=1024 * 1024, data=b"", env=None, include_stderr=False
+):
     process = subprocess.Popen(
         argv,
         cwd=directory,
         env=env if env is not None else control_environment(),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        # Docker logs relays the container's two streams separately. Merge at
+        # the pipe so the private log has one byte budget and one reader.
+        stderr=subprocess.STDOUT if include_stderr else subprocess.PIPE,
         start_new_session=os.name != "nt",
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
@@ -51,9 +55,10 @@ def run_control(argv, directory, *, timeout=60, maximum=1024 * 1024, data=b"", e
 
     threads = [
         threading.Thread(target=drain, args=(process.stdout, True), daemon=True),
-        threading.Thread(target=drain, args=(process.stderr, False), daemon=True),
         threading.Thread(target=send, daemon=True),
     ]
+    if process.stderr is not None:
+        threads.append(threading.Thread(target=drain, args=(process.stderr, False), daemon=True))
     for thread in threads:
         thread.start()
     deadline = time.monotonic() + timeout

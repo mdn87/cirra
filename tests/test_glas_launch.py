@@ -33,11 +33,11 @@ def test_launcher_discards_parent_credentials_before_glas(tmp_path, monkeypatch)
     monkeypatch.setattr(sys, "argv", [str(script), "--exec", sys.executable, "-c", "pass"])
     observed = {}
 
-    def capture(command, *, cwd, env):
+    def capture(command, *, cwd, env, timeout):
         observed.update(command=command, cwd=cwd, env=env)
         return 0
 
-    monkeypatch.setattr(module.subprocess, "call", capture)
+    monkeypatch.setattr(module, "launch", capture)
     assert module.main() == 0
     assert observed["command"][1:5] == ["-m", "glas", "run", "--manifest"]
     for name in (
@@ -105,13 +105,13 @@ def test_manifest_is_selected_relative_to_the_callers_directory(tmp_path, monkey
     monkeypatch.setenv("GLAS_MANIFEST", filename)
     monkeypatch.setattr(sys, "argv", [module.__file__, "--exec", "unused"])
 
-    def check_manifest(command, *, cwd, env):
+    def check_manifest(command, *, cwd, env, timeout):
         selected = Path(command[command.index("--manifest") + 1])
         assert cwd == repo
         assert (cwd / selected).read_text() == "selected by caller"
         return 0
 
-    monkeypatch.setattr(module.subprocess, "call", check_manifest)
+    monkeypatch.setattr(module, "launch", check_manifest)
     assert module.main() == 0
 
 
@@ -134,7 +134,7 @@ def test_relative_glas_settings_use_the_callers_directory(tmp_path, monkeypatch,
     monkeypatch.setenv("GLAS_HOME", "state")
     monkeypatch.setenv("GLAS_PYTHON", interpreter)
 
-    def check_paths(command, *, cwd, env):
+    def check_paths(command, *, cwd, env, timeout):
         assert cwd == repo
         expected_interpreter = (
             caller / interpreter if interpreter == "tools/python" else Path("python")
@@ -144,5 +144,34 @@ def test_relative_glas_settings_use_the_callers_directory(tmp_path, monkeypatch,
         assert str(checkout / "src") in env["PYTHONPATH"].split(module.os.pathsep)
         return 0
 
-    monkeypatch.setattr(module.subprocess, "call", check_paths)
+    monkeypatch.setattr(module, "launch", check_paths)
     assert module.main() == 0
+
+
+@pytest.mark.parametrize(
+    "args,finite",
+    [
+        (["serve-audit-reads"], False),
+        (["serve-webhooks"], False),
+        (["worker"], False),
+        (["worker", "--once"], True),
+        (["sync"], True),
+        (["--exec", "finite"], True),
+        (["--supervised", "--exec", "daemon"], False),
+    ],
+)
+def test_deadline_applies_to_finite_commands_only(args, finite):
+    launcher = load_launcher()
+    assert bool(launcher.deadline(args)) is finite
+
+
+def test_finite_child_timeout_returns_distinct_failure(tmp_path, capsys):
+    launcher = load_launcher()
+    rc = launcher.launch(
+        [sys.executable, "-c", "import time; time.sleep(20)"],
+        cwd=tmp_path,
+        env=launcher.os.environ.copy(),
+        timeout=0.2,
+    )
+    assert rc == 124
+    assert "deadline" in capsys.readouterr().err

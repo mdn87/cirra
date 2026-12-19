@@ -157,12 +157,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("/"))
     actions = parser.add_mutually_exclusive_group(required=True)
+    actions.add_argument(
+        "--check", action="store_true", help="Compare installed files without writing or reloading"
+    )
     actions.add_argument("--stage", type=Path)
     actions.add_argument("--apply", type=Path, metavar="NEW_ROLLBACK_DIRECTORY")
     actions.add_argument("--restore", type=Path, metavar="ROLLBACK_DIRECTORY")
     args = parser.parse_args()
     root = args.root.resolve()
-    if not args.stage and (os.name != "posix" or os.geteuid() != 0):
+    if not (args.stage or args.check) and (os.name != "posix" or os.geteuid() != 0):
         parser.error("applying or restoring requires the Linux operator")
     if args.restore:
         restore(root, args.restore)
@@ -177,6 +180,11 @@ def main():
         for p, data in files.items()
         if not (root / p).is_file() or (root / p).read_bytes() != data
     }
+    if args.check:
+        if changed:
+            parser.exit(1, f"Incident overlay drift: {len(changed)} files missing or changed.\n")
+        print("Incident overlay matches the staged files")
+        return
     if not changed:
         print("Already installed")
         return
@@ -220,8 +228,9 @@ def verify_and_reload(root):
                 *(n.replace("@.", "@seed.") for n in PRODUCERS),
             ],
             check=True,
+            timeout=90,
         )
-        subprocess.run(["systemctl", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=30)
 
 
 def restore(root, backup):
@@ -247,7 +256,7 @@ def restore(root, backup):
         else:
             atomic(root / p, (backup / p).read_bytes(), mode)
     if root == Path("/"):
-        subprocess.run(["systemctl", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=30)
 
 
 if __name__ == "__main__":

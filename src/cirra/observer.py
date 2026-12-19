@@ -229,15 +229,18 @@ class DockerExecutor:
             if state["State"]["ExitCode"] != exit_code or state["State"].get("OOMKilled"):
                 raise CirraError("container state is inconsistent or exceeded its memory limit")
             try:
-                log = run(["logs", "--tail", "200", container], maximum=131072)
+                log = run(["logs", "--tail", "200", container], maximum=131072, include_stderr=True)
             except CirraError:
                 log = b"Container log unavailable or exceeded the 128 KiB limit.\n"
-            (directory / "container.log").write_bytes(log)
+            log_path = directory / "container.log"
+            descriptor = os.open(log_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(log)
             return {
                 "container_id": container,
                 "image_id": policy["image"],
                 "exit_code": exit_code,
-                "log_path": str(directory / "container.log"),
+                "log_path": str(log_path),
                 "log_sha256": hashlib.sha256(log).hexdigest(),
             }
         finally:

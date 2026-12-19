@@ -15,6 +15,28 @@ import pytest
 DEPLOY = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/deploy-ha.py"))
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_switch_can_resume_workers_when_admission_is_full(monkeypatch, legacy):
+    import urllib.error
+    import urllib.request
+    from contextlib import nullcontext
+
+    seen = []
+
+    def get(url, timeout):
+        seen.append(url)
+        assert timeout == 3
+        if legacy and url.endswith("/livez"):
+            raise urllib.error.HTTPError(url, 404, "unknown", {}, io.BytesIO())
+        return nullcontext(SimpleNamespace(status=200))
+
+    monkeypatch.setattr(urllib.request, "urlopen", get)
+    DEPLOY["Controller"](SimpleNamespace(mac=False)).ready()
+    assert seen == ["http://127.0.0.1:18796/livez"] + (
+        ["http://127.0.0.1:18796/healthz"] if legacy else []
+    ) + ["http://127.0.0.1:8797/healthz"]
+
+
 @pytest.mark.parametrize(
     "state,busy",
     [

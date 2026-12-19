@@ -87,6 +87,11 @@ def register(commands):
     )
     health.add_argument("--max-heartbeat-age", type=int, default=1200)
     health.add_argument(
+        "--measure-storage",
+        action="store_true",
+        help="measure retained receipt, observer log and report counts and bytes",
+    )
+    health.add_argument(
         "--attention-window",
         type=int,
         default=None,
@@ -142,6 +147,7 @@ def run(args, credential, capture):
             args.max_heartbeat_age,
             args.attention_window,
             service_config=load_service(args.service_config) if args.service_config else None,
+            measure_storage=args.measure_storage,
         )
     if args.command == "jobs":
         from cirra.health import queue_metrics

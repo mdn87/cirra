@@ -1,12 +1,53 @@
 """Launch this application's trusted command with explicit BWS references."""
 
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT = ["{python}", "-m", "cirra"]
+
+
+def deadline(args):
+    if (
+        args[:1] in (["serve-webhooks"], ["serve-audit-reads"])
+        or (args[:1] == ["worker"] and "--once" not in args)
+        or args[:2] == ["--supervised", "--exec"]
+    ):
+        return None
+    return 1800
+
+
+def launch(command, *, cwd, env, timeout):
+    if timeout is None:
+        return subprocess.call(command, cwd=cwd, env=env)
+    process = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=os.name != "nt")
+    try:
+        return process.wait(timeout=timeout)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+        # The CLI is a child of Glas. Bound cleanup for both processes.
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    check=False,
+                )
+            else:
+                os.killpg(process.pid, signal.SIGKILL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=10)
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        print("Glas command deadline expired. Check its outcome before retrying.", file=sys.stderr)
+        return 124
 
 
 def main():
@@ -23,6 +64,9 @@ def main():
     python = ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     app_python = str(python) if python.is_file() else sys.executable
     args = sys.argv[1:]
+    timeout = deadline(args)
+    if args[:2] == ["--supervised", "--exec"]:
+        args = args[1:]
     command = (
         args[1:]
         if args[:1] == ["--exec"]
@@ -59,7 +103,7 @@ def main():
             if glas is not None
             else sys.executable
         )
-    return subprocess.call(
+    return launch(
         [
             glas_python,
             "-m",
@@ -71,6 +115,7 @@ def main():
             *command,
         ],
         cwd=ROOT,
+        timeout=timeout,
         env=env,
     )
 
