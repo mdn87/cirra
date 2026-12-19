@@ -115,7 +115,11 @@ def test_new_authority_gets_one_hour_to_replace_its_donors_backup(tmp_path):
     )
 
 
-def test_health_reports_legacy_census_until_new_admission_resumes(tmp_path):
+def test_health_reports_legacy_census_until_new_admission_resumes(tmp_path, monkeypatch):
+    # The isolated suite shares a 128 MiB tmpfs. Hold the free-space reserve
+    # constant while testing the transition from a cold census to admission.
+    disk = SimpleNamespace(total=128 * 1024**2, free=64 * 1024**2)
+    monkeypatch.setattr("cirra.health.shutil.disk_usage", lambda path: disk)
     queue = Queue(tmp_path, maximum=64)
     route = SimpleNamespace(name="repo", digest="policy-1")
     stamp = utc_now()
@@ -145,12 +149,17 @@ def test_health_reports_legacy_census_until_new_admission_resumes(tmp_path):
 
     assert queue.maintain()
     warm = check(tmp_path, include_metrics=True)
-    assert warm["healthy"] is True
+    assert warm["healthy"] is True, warm["problems"]
     assert warm["queue_metrics"]["census_pending"] is False
     assert warm["queue_metrics"]["remaining"] == 64
     assert not queue.enqueue(route, {**hint, "delivery": "new", "payload_digest": "new"})[
         "duplicate"
     ]
+    disk.free = 3 * 1024**2
+    low_space = check(tmp_path, include_metrics=True)
+    assert low_space["healthy"] is False
+    assert [problem["kind"] for problem in low_space["problems"]] == ["disk"]
+    assert low_space["queue_metrics"]["census_pending"] is False
 
 
 @pytest.fixture
