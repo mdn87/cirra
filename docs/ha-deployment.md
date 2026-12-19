@@ -39,6 +39,21 @@ limited to the `cirra/isolated-tests` definition digest; changing model, quotas,
 repositories, check source, or other policy fields is refused. The quorum's
 existing policy keys and daily counters are never reset.
 
+**Deploy the Mac input staging fix on both hosts at the same exact revision.**
+The observer digest includes the bytes of `observer.py` even on Linux. Stage,
+preview and activate the same full commit SHA on both hosts and verify each
+route's execution pin with that release. Copying the module onto the standby
+alone would leave its pins stale and the worker would refuse those jobs.
+
+On `intelmac`, the dedicated Colima VM for `cirra-ha-observer` must see
+`~/.local/share/cirra-standby/observer-work` at the same absolute path,
+read-only. Keep the private state tree outside the VM. The Mac worker needs
+write access to that existing directory to create a private temporary parent
+for each run. Only `source.tar`, the verified `runner.py` and `commands.json`
+enter the container's read-only `/input` mount. Test the pinned image with the
+native worker account and confirm the temporary directory disappears after a
+successful run and a timeout. Receipts and logs stay in private state.
+
 ## Roll out with one healthy origin
 
 ### Native Linux stop and restart

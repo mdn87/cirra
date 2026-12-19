@@ -5,7 +5,10 @@ import json
 import os
 import re
 import shutil
+import sys
+import tempfile
 import uuid
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -153,7 +156,19 @@ class DockerExecutor:
             raise CirraError("Docker image does not match the pinned Linux image")
         if image.get("Config", {}).get("Volumes"):
             raise CirraError("observer images must not declare persistent volumes")
-        inputs = directory / "input"
+        if sys.platform == "darwin" and policy["docker_context"] == "cirra-ha-observer":
+            # Colima sees only this read-only share. Keep the traversable input
+            # directory inside a private per-run parent on the Mac.
+            work = Path.home().resolve() / ".local/share/cirra-standby/observer-work"
+            if not work.is_dir() or work.resolve() != work:
+                raise CirraError("the Mac observer requires its dedicated observer-work directory")
+            staging = tempfile.TemporaryDirectory(dir=work)
+        else:
+            staging = nullcontext(directory)
+        with staging as root:
+            return self._run_container(run, policy, archive, directory, name, Path(root) / "input")
+
+    def _run_container(self, run, policy, archive, directory, name, inputs):
         inputs.mkdir()
         # The service uses umask 0077 for credentials and state. Only these
         # credential-free inputs must be readable by the sandbox's different UID.

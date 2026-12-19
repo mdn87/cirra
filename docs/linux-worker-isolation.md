@@ -29,7 +29,9 @@ The host already provides `uidmap`, `slirp4netns` and `fuse-overlayfs`.
 Transfer the pinned observer image with `docker save`/`docker load` and verify
 its exact ID. Keep context name `cirra-ha-observer` on both hosts, selecting
 the dedicated Linux socket and existing Mac VM. Observer source changes still
-require the managed pin update; admission identity and quotas stay unchanged.
+require the [same release and managed pin update on both hosts](ha-deployment.md#stage-and-check).
+Only the Mac stages inputs through the dedicated Colima share. Linux keeps
+the per-run input directory under its private state.
 
 ## Privilege boundary
 
@@ -82,12 +84,37 @@ Expose only the credential files each role needs.
 
 OpenSSH locates its default config through the account's registered home,
 not the service's `HOME` environment variable. Keep the daemon home masked.
-For backup and refresh, place a root-owned `ssh` wrapper first on their PATH
+For backup and refresh, use a root-owned `ssh` wrapper ahead of system tools
 that executes `/usr/bin/ssh -F /srv/lugos/services/cirra/service-home/.ssh/config "$@"`.
 Mount each role's existing scoped SSH directory read-only at that `.ssh` path;
 retain strict host-key checking. Point the health service's working directory
 at `ha-current`, since older operator-only releases are inaccessible to the
 new account.
+
+### Standby refresh reader
+
+For `cirra-standby-refresh.service` only, install
+`zzzzzz-reader-path.conf` in `/etc/systemd/system/cirra-standby-refresh.service.d/`.
+Make this the final environment file so a legacy PATH in the repository
+environment cannot override the reader's tools.
+
+```ini
+[Service]
+EnvironmentFile=/etc/systemd/system/cirra-standby-refresh.service.d/zzzzzz-reader-path.env
+```
+
+Put this single assignment in `zzzzzz-reader-path.env` in the same directory.
+
+```sh
+PATH=/srv/lugos/services/cirra/service-home/.ssh/bin:/srv/lugos/services/cirra/backup-bin:/usr/local/bin:/usr/bin:/bin
+```
+
+The first directory supplies the mounted reader-only `restic --no-lock`
+launcher. The second supplies the scoped SSH wrapper. Keep the backup writer
+on its own tools with normal repository locking. After reloading systemd,
+verify the reader with a full restore into scratch space.
+
+### Verify the cutover
 
 Verify native role credentials, quorum access, reader authorization and
 receiver health before resuming Linux and then Mac. Verify live worker
