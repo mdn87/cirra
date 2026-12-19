@@ -223,7 +223,9 @@ def run(args):
         result[name] = "failed"
         try:
             trust = (
-                args.service_config.with_name("monitoring-ca.pem") if args.service_config else None
+                Path(args.service_config).with_name("monitoring-ca.pem")
+                if args.service_config
+                else None
             )
             push(
                 read_push_url(path),

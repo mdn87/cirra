@@ -133,10 +133,10 @@ def test_reporter_alerts_for_active_worker_and_keeps_telemetry_failures_separate
         check=health,
         load_service=lambda _: config,
         read_push_url=str,
-        push=lambda name, ok, _: pushed.append((name, ok)),
+        push=lambda name, ok, _, trust: pushed.append((name, ok, trust)),
     )
     assert reporter["run"](args)["problems"] == ["webhook_p99"]
-    assert pushed == [("host", False), ("worker", False)]
+    assert pushed == [("host", False, None), ("worker", False, None)]
     state["worker_state"] = "standby"
     assert reporter["run"](args)["healthy"]
     env.update(reader_latency=lambda: "slow")
@@ -144,7 +144,7 @@ def test_reporter_alerts_for_active_worker_and_keeps_telemetry_failures_separate
     voters[next(iter(voters))] = "malformed-private-data"
     env.update(reader_latency=lambda: "unavailable")
     result = reporter["run"](args)
-    assert result["healthy"] and pushed[-1] == ("host", True)
+    assert result["healthy"] and pushed[-1] == ("host", True, None)
     assert result["storage_metrics"] == {"total_bytes": 120}
     assert "webhook_metrics_unavailable" in result["warnings"]
     assert "malformed-private-data" not in json.dumps(result)
