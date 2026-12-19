@@ -110,6 +110,19 @@ def test_native_health_reports_host_and_only_current_active_role(
     assert TOKEN not in json.dumps(result)
 
 
+@pytest.mark.parametrize(
+    "status,reason", [(404, "destination_refused"), (502, "upstream_failed"), (500, "http")]
+)
+def test_heartbeat_refusal_reports_only_a_fixed_reason(reporter, kuma, tmp_path, status, reason):
+    args = arguments(tmp_path, kuma)
+    heartbeat(Queue(tmp_path), state="standby")
+    kuma.status, kuma.body = status, TOKEN.encode()
+    result = reporter["run"](args)
+    assert result["host_heartbeat"] == "failed"
+    assert result["host_heartbeat_error"] == reason
+    assert TOKEN not in json.dumps(result)
+
+
 def test_stale_running_status_cannot_refresh_the_active_monitor(reporter, kuma, tmp_path):
     args = arguments(tmp_path, kuma)
     heartbeat(Queue(tmp_path), heartbeat_at="2020-01-01T00:00:00+00:00")

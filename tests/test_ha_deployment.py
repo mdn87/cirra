@@ -26,13 +26,13 @@ def test_switch_can_resume_workers_when_admission_is_full(monkeypatch, legacy):
     def get(url, timeout):
         seen.append(url)
         assert timeout == 3
-        if legacy and url.endswith("/livez"):
+        if legacy and url.endswith("/startupz"):
             raise urllib.error.HTTPError(url, 404, "unknown", {}, io.BytesIO())
         return nullcontext(SimpleNamespace(status=200))
 
     monkeypatch.setattr(urllib.request, "urlopen", get)
     DEPLOY["Controller"](SimpleNamespace(mac=False)).ready()
-    assert seen == ["http://127.0.0.1:18796/livez"] + (
+    assert seen == ["http://127.0.0.1:18796/startupz"] + (
         ["http://127.0.0.1:18796/healthz"] if legacy else []
     ) + ["http://127.0.0.1:8797/healthz"]
 

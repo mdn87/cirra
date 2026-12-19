@@ -8,13 +8,14 @@ import sqlite3
 import stat
 import sys
 import tempfile
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
 from cirra import audits
 from cirra.audit_worker import repository_of, route_for
 from cirra.domain import CirraError, canonical, digest
-from cirra.job_queue import AuditQueue
+from cirra.job_queue import ACTIVE_AUDIT, AuditQueue
 from cirra.publish import sync_directory
 from cirra.reviewer import unique_object
 from cirra.service_config import load_service
@@ -24,6 +25,7 @@ from cirra.vendor.production_audit.scripts import validate_report
 HEX = re.compile("[0-9a-f]{64}")
 MAX_MD = 4 * 1024 * 1024
 MAX_INPUT = audits.MAX_REPORT_BYTES + 2 * MAX_MD + 65536
+ATTEMPT_BATCH = 256
 
 
 class Refusal(CirraError):
@@ -58,20 +60,62 @@ def parse(raw):
     return json.loads(raw, object_pairs_hook=unique_object)
 
 
-def pending(state, config):
+def waiting_rows(store, jobs):
+    """Read only binding metadata, never saved report bodies, with one connection."""
+    with store.connection() as connection:
+        for start in range(0, len(jobs), ATTEMPT_BATCH):
+            batch = jobs[start : start + ATTEMPT_BATCH]
+            keys = [job["attempt_id"] for job in batch]
+            params = ",".join("?" for _ in keys)
+            rows = connection.execute(
+                "SELECT attempt_id, audit_id, repository_key, tier, head, scope, state, "
+                f"identity_json, report_digest FROM audits WHERE attempt_id IN ({params})",
+                keys,
+            )
+            by_id = {row["attempt_id"]: row for row in rows}
+            for job in batch:
+                require(job["attempt_id"] in by_id, "missing audit attempt")
+                yield job, by_id[job["attempt_id"]]
+
+
+def scan(state):
     safe(state / "cirra.sqlite3")
     safe(state / "audit-queue", folder=True)  # AuditQueue would create a missing directory.
-    store = Store(state, readonly=True)
     jobs, bad = AuditQueue(state).scan()
     require(not bad, "unreadable audit jobs")
+    return jobs
+
+
+def summary(state):
+    jobs = scan(state)
+    active = [j for j in jobs if j["state"] in ACTIVE_AUDIT]
+    today = datetime.now(UTC).date().isoformat()
+    return dict(
+        active=dict(Counter(j["state"] for j in active)),
+        oldest_active=min((j["accepted_at"] for j in active), default=None),
+        admitted_today=sum(j.get("admitted_on") == today for j in jobs),
+        recent_errors=dict(
+            Counter(j["state"] for j in jobs if j["state"] in ("attention", "failed"))
+        ),
+    )
+
+
+def pending(state, config):
+    jobs = scan(state)
+    store = Store(state, readonly=True)
+    waiting = []
     for job in jobs:
         if job["state"] != "awaiting_import":
             continue
+        # A replacement can be recorded before the worker settles its predecessor.
+        successor = job.get("superseded_by")
+        require(successor is None or re.fullmatch("[a-f0-9]{32}", successor), "invalid successor")
+        if job["cancel_requested"] or successor is not None:
+            continue
+        require(job.get("attempt_id"), "missing waiting attempt")
+        waiting.append(job)
+    for job, row in waiting_rows(store, waiting):
         attempt = job["attempt_id"]
-        require(
-            attempt and not job["cancel_requested"] and not job["superseded_by"], "inactive job"
-        )
-        row = audits.get(store, attempt)
         identity = job["identity"]
         name = job["context"].get("route")
         route = route_for(config.routes, name, identity)
@@ -113,7 +157,7 @@ def pending(state, config):
                 base=identity["base"],
                 state=row["state"],
             ),
-            row.get("report_digest"),
+            row["report_digest"],
         )
 
 
@@ -237,9 +281,26 @@ def execute(args):
         and not inbox.is_relative_to(state.parent),
         "invalid managed state or inbox",
     )
+    if args.command == "summary":
+        result = summary(state)
+        require(selector.resolve(strict=True) == state, "selector changed")
+        return result
     rows = list(pending(state, load_service(args.service_config)))
     require(selector.resolve(strict=True) == state, "selector changed")
     if args.command == "list":
+        for item, saved in rows:
+            # Hints for interrupted reviews. Only verify can authenticate the
+            # contents against the packet, receipt and independent decision.
+            parent = inbox / item["attempt_id"]
+            staged = []
+            if parent.exists():
+                safe(parent, private=True, folder=True)
+                for candidate in parent.iterdir():
+                    if HEX.fullmatch(candidate.name) and (saved is None or saved == candidate.name):
+                        safe(candidate, private=True, folder=True)
+                        staged.append(candidate.name)
+            item["staged_digests"] = sorted(staged)
+        require(selector.resolve(strict=True) == state, "selector changed")
         return [item for item, _ in rows]
     matches = [(item, saved) for item, saved in rows if item["attempt_id"] == args.attempt]
     require(len(matches) == 1, "expected one waiting attempt")
@@ -292,6 +353,7 @@ def main():
         parser.add_argument(option, type=Path, required=True)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list")
+    commands.add_parser("summary")
     for action in ("packet", "stage", "verify"):
         sub = commands.add_parser(action)
         sub.add_argument("attempt")

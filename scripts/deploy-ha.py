@@ -475,11 +475,11 @@ class Controller:
         while time.monotonic() < deadline:
             try:
                 for port in [18796] if self.p.mac else [18796, 8797]:
-                    # Paused workers cannot drain a full queue. Probe receiver liveness
-                    # during a switch. Older installations only expose /healthz.
+                    # Check quorum even when the paused workers cannot drain the queue.
+                    # Older installations only expose /healthz.
                     base = f"http://127.0.0.1:{port}"
                     try:
-                        path = "/livez" if port == 18796 else "/healthz"
+                        path = "/startupz" if port == 18796 else "/healthz"
                         probe = urllib.request.urlopen(base + path, timeout=3)
                     except urllib.error.HTTPError as exc:
                         exc.close()

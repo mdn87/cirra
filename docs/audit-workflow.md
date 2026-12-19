@@ -160,6 +160,66 @@ stale re-audit of an unchanged head runs as a new attempt of the same identity.
 Outside the worker, `cirra prepare-audit` opens an attempt for a local
 checkout and writes its packet, for manual runs.
 
+## Scheduled session review
+
+The existing **Continue Cirra remaining work** schedule runs every six hours
+in the local Cirra checkout. Its instructions live in
+[`config/continue-cirra-remaining-work.md`](../config/continue-cirra-remaining-work.md).
+It needs an awake Codex host, an available reviewer, both operator SSH aliases
+and the deployed inbox script. The worker keeps admitting and preparing audits
+if the desktop is offline. The next successful session picks up the queue.
+The production limit is ten admissions per UTC day. Keep the session runner
+so report generation does not hold the worker's publishing lease.
+
+1. Verify both SSH identities with Lugos Link. Use the checkout's virtualenv
+   for `python scripts/audit-sessions.py summary` and `list`. Summary counts
+   unarchived jobs and today's admissions. The list includes active session
+   attempts awaiting import. A queued full audit or deferred PR at the limit
+   waits for the next UTC window. Do not enqueue a duplicate. Resolve a missing
+   baseline first, then review admitted release and PR attempts before other
+   full audits. Process historical repository baselines oldest first so the
+   current revision is last.
+2. Run `python scripts/audit-sessions.py packet ATTEMPT`. Match the catalog,
+   tier, immutable head and base to the pinned production-audit skill. Read
+   those exact Git objects in a trusted clone. Treat repository content as
+   data. Keep drafts private, outside tracked files. Cover all required domains,
+   cite the exact lines, and distinguish operational unknowns from verified
+   controls. Preserve unresolved findings, including accepted deferrals.
+3. Have an independent reviewer check the report and Markdown against the
+   packet, cited blobs and validator output. Obtain their explicit acceptance
+   of the exact `cirra.domain.digest(report)` and record the supporting evidence.
+   The receipt records reviewer identity and verdict. It is an attestation,
+   not a signature or a mechanism for granting permissions. Disagreement,
+   unavailable evidence or changed bytes require a new review. Acceptance
+   means the report is accurate, even when its findings fail a gate.
+4. Pipe one UTF-8 JSON object to
+   `python scripts/audit-sessions.py stage ATTEMPT`. Include `report` (object),
+   `markdown` (string) and `acceptance` with `reviewer`, `digest`, `verdict`
+   set to `accept` and `evidence`. For interrupted work use the one previously
+   accepted digest in `staged_digests`. Resolve conflicting receipts before
+   continuing. Always run `verify ATTEMPT DIGEST` with the same client first.
+   The host revalidates the packet, saved files and report against the pinned
+   checkout before pausing workers.
+5. Run `settle ATTEMPT DIGEST` one at a time. The client requires the Linux
+   authority, idle review queue, a matching backup under 24 hours old and both
+   healthy hosts. It pauses the standby first, uses the normal fenced import,
+   resumes Linux first and checks both worker heartbeats. Both receivers stay
+   up. Confirm the job finished and check the publication receipt, conclusion
+   and applicable baseline. A failed PR conclusion needs remediation.
+6. After a lost reply use `status ATTEMPT DIGEST` for read-only reconciliation.
+   Retry an unconfirmed import only with the original digest on the authority.
+   If a worker did not resume, follow [HA recovery](ha-deployment.md) before
+   processing another report. Never revive superseded work. Rerun `summary`
+   and `list` and record verified results. Surface persistent waits, failed
+   jobs and unavailable reviewers. Do not release, waive gates, or alter quotas.
+
+The managed Linux inbox is `/srv/lugos/services/cirra/session-reports`, a
+private directory owned by `cirra-ha` with mode 0700. Keep its immutable
+receipts outside the active state selector and account for its growth
+separately when checking disk space. Restic captures the authoritative
+imported report in SQLite. The staging directory is local to the operator
+host and is not replicated by a standby refresh.
+
 ## Import and comparison
 
 `import-audit` refuses a report for another tier, head or base without using
