@@ -2,12 +2,13 @@
 
 import json
 import os
-import re
 import stat
 import sys
 import tempfile
 from pathlib import Path
 
+from cirra.backup_observation import GENERATION
+from cirra.data_authority import HEX
 from cirra.private_transfer import _cli
 
 STATE = Path("/srv/lugos/state/cirra-ha")
@@ -32,7 +33,7 @@ def read_native(source):
 
 
 def backup(version, expected):
-    if not all(re.fullmatch("[0-9a-f]{64}", key) for key in (version, expected)):
+    if not GENERATION.fullmatch(version) or not HEX.fullmatch(expected):
         raise ValueError("invalid backup identity")
     credentials = MOUNTS / f"cirra-private-backup@{version}.service"
     if (

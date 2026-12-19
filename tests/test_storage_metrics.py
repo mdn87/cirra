@@ -1,6 +1,7 @@
 """Lifetime evidence is measured privately and stays on the service volume."""
 
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +26,21 @@ def test_timer_reports_headroom_without_visiting_retained_files(tmp_path, monkey
     assert metrics["free_bytes"] == 499 and metrics["reserve_bytes"] == 500
     assert metrics["database_bytes"] == metrics["wal_bytes"] == 0
     assert "retained" not in metrics and not (tmp_path / "cirra.sqlite3").exists()
+
+
+def test_storage_inventory_through_managed_selector(tmp_path):
+    physical = tmp_path / "current.restores" / ("a" * 64)
+    physical.mkdir(parents=True)
+    heartbeat(Queue(physical))
+    selector = tmp_path / "current"
+    try:
+        selector.symlink_to(physical, target_is_directory=True)
+    except OSError:
+        if os.name == "nt":
+            pytest.skip("Windows requires permission to create a symlink")
+        raise
+    result = health.check(selector, measure_storage=True)
+    assert result["storage_metrics"]["retained"]["reports"]["count"] == 0
 
 
 def test_storage_cli_measures_private_receipts_logs_and_report_bytes(tmp_path, capsys):

@@ -237,11 +237,24 @@ def approved(monkeypatch):
     monkeypatch.setenv("CIRRA_APPROVED_BACKUP_REPOSITORY", value)
 
 
-@pytest.mark.skipif(os.name != "posix", reason="Linux systemd adapter")
-def test_clean_backup_adapter_and_restore(tmp_path, monkeypatch):
+def test_clean_backup_adapter_distinguishes_version_from_host(monkeypatch):
     script = Path(__file__).resolve().parents[1] / "scripts/run-coordinated-backup.py"
     backup = runpy.run_path(str(script))["backup"]
-    version = digest("synthetic version")
+    monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
+    for version in ("seed", digest("synthetic version")):
+        with pytest.raises(ValueError, match="wrong unit"):
+            backup(version, HOST)
+        with pytest.raises(ValueError, match="identity"):
+            backup(version, "seed")
+    with pytest.raises(ValueError, match="identity"):
+        backup("../other", HOST)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux systemd adapter")
+@pytest.mark.parametrize("version", ["seed", digest("synthetic version")])
+def test_clean_backup_adapter_and_restore(tmp_path, monkeypatch, version):
+    script = Path(__file__).resolve().parents[1] / "scripts/run-coordinated-backup.py"
+    backup = runpy.run_path(str(script))["backup"]
     fresh, owner = fixture(tmp_path)
     state = tmp_path / "current.restores" / version
     state.parent.mkdir()
@@ -254,8 +267,6 @@ def test_clean_backup_adapter_and_restore(tmp_path, monkeypatch):
     monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
     with pytest.raises(ValueError, match="wrong unit"):
         backup(version, HOST)
-    with pytest.raises(ValueError, match="identity"):
-        backup("../other", HOST)
     monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(credentials))
     values = {
         "witness": KEY,

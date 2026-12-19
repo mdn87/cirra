@@ -64,6 +64,12 @@ manager first. Keep the existing backup timers disabled until the selected
 version and its private transfer directory are ready. Use the same enrolled
 witness. Generating a new one would invalidate historical evidence.
 
+The base backup unit still requires `cirra-backup-witness.socket`. Keep the
+[witness socket and service](state-recovery.md) installed even when the
+encrypted credential supplies the witness. The unit instance is `seed` for
+the initial state or the 64-character hexadecimal version after a restore.
+`CIRRA_LOCAL_DATA_HOST` always requires the enrolled host's 64-character digest.
+
 From the verified release checkout, after installing the base unit, managed
 runtime and dedicated-account overrides, install the following as root.
 
@@ -73,12 +79,12 @@ unit=cirra-private-backup@.service.d
 for name in 85-local-encrypted-witness.conf 90-private-file-contract.conf; do
     install -D -o root -g root -m 0644 "examples/systemd/ha/$unit/$name" "/etc/systemd/system/$unit/$name"
 done
-systemd-analyze verify cirra-private-backup@seed.service
+systemd-analyze verify cirra-backup-witness.socket cirra-private-backup@seed.service
 systemctl daemon-reload
 ```
 
 Run `python -m pytest -q tests/test_private_transfer.py -k clean_backup_adapter`
-on Linux to rehearse capture and restore into a fresh tree with synthetic
+on Linux to rehearse capture and restore for both state versions with synthetic
 credentials and simulated repository transport. Inspect the effective unit for
 the dedicated user, private temporary directory and three credential bindings.
 After enabling the timer, confirm the worker records a verified off-host restore
