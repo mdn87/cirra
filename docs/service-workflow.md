@@ -556,13 +556,22 @@ to the loopback receiver. Public health requests return HTTP 200, unsigned
 deliveries return HTTP 401, and GitHub's authenticated ping returns HTTP 202.
 The existing HTTPS service on port 443 remains private to the tailnet.
 
-The operator completed Claude subscription login on the host. Both Cirra
-services are running and enabled at boot. If the login expires, renew it with:
+The [isolated Linux worker](linux-worker-isolation.md) uses its own Claude
+subscription login. Signing into the operator's shell leaves the worker
+signed out. In an interactive SSH session on `lugos-host`, the account owner
+can renew the worker login with the pinned executable and service home.
 
-```text
-ssh lugos-host
-/home/matt/.local/bin/claude auth login
+```sh
+sudo -u cirra-ha env -i HOME=/srv/lugos/services/cirra/worker-home \
+  PATH=/srv/lugos/services/cirra/runtime-bin:/usr/local/bin:/usr/bin:/bin \
+  /srv/lugos/services/cirra/runtime-bin/claude auth login --claudeai
 ```
+
+Complete the browser prompt and enter any code only in that terminal.
+Check the same command with `auth status --json` in place of
+`auth login --claudeai`. Share only whether `loggedIn` is true.
+An existing uncertain review still needs explicit operator reconciliation.
+Signing in does not replay the model call or change a published check.
 
 The service can run CI even while the reviewer login needs renewal. The public
 repository currently uses anonymous collection; configure a separate read-only reader credential for
