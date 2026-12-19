@@ -5,13 +5,14 @@ import os
 import re
 import subprocess
 import sys
-from contextlib import ExitStack
 from pathlib import Path
 
 from cirra.domain import CirraError
 from cirra.incident_state import save
 from cirra.locking import change_lock
 
+BACKUP_TIMEOUT = 26 * 60  # Allow the unit its full 25 minutes plus manager overhead.
+CONTROL_TIMEOUT = 15
 GENERATION = re.compile("seed|[0-9a-f]{64}")
 INVOCATION = re.compile("[0-9a-f]{32}")
 PRIVATE = Path("/run/cirra-backup-correlation")
@@ -23,6 +24,7 @@ class Observation:
         self.private, self.public = private, public
         self.active = private / "active.json"
         self.summary = public / "summary.json"
+        self.pending = private / "in-flight.json"
 
     def write(self, data):
         save(self.active, data)
@@ -54,31 +56,69 @@ class Observation:
         with change_lock(self.private, "record", 5):
             self.write({"parent": parent, "child": "", "unit": "", "state": "selecting"})
 
+    def settled(self, run):
+        # A timed-out systemctl client does not cancel the manager's job. Reconcile
+        # the original unit even when the selector has since moved to another version.
+        if not self.pending.exists():
+            return True
+        generation = json.loads(self.pending.read_bytes())["generation"]
+        if not GENERATION.fullmatch(generation):
+            raise ValueError("invalid pending backup generation")
+        result = run(
+            [
+                "systemctl",
+                "show",
+                "--all",
+                "-p",
+                "LoadState,ActiveState,Job",
+                f"cirra-private-backup@{generation}.service",
+            ],
+            timeout=CONTROL_TIMEOUT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        return (
+            result.returncode == 0
+            and fields.get("LoadState") == "loaded"
+            and fields.get("ActiveState") in ("inactive", "failed")
+            and fields.get("Job") in ("", "0")
+        )
+
     def start(self, generation, parent, *, run=subprocess.run):
         if not GENERATION.fullmatch(generation):
             raise ValueError("invalid backup generation")
         unit = f"cirra-private-backup@{generation}.service"
-        # A supervisor is a fixed singleton. Keep this lock through synchronous systemctl start.
-        with ExitStack() as held:
+        # Single-flight supervisor. Payload callbacks take only the short record lock.
+        with change_lock(self.private, "supervisor", 0):
             try:
-                held.enter_context(change_lock(self.private, "supervisor", 5))
-                with change_lock(self.private, "record", 5):
-                    record = self.read()
-                    if (
-                        not INVOCATION.fullmatch(parent)
-                        or record.get("parent") != parent
-                        or record.get("state") != "selecting"
-                    ):
-                        raise ValueError("no current supervisor")
-                    self.write(dict(record, state="pending", unit=unit))
-            except (OSError, ValueError, CirraError):
-                print("Running backup without matching recovery evidence", file=sys.stderr)
-                return run(["systemctl", "start", unit], check=False).returncode
-            child = run(["systemctl", "start", unit], check=False)
+                if not self.settled(run):
+                    print("Prior backup is still active or unconfirmed", file=sys.stderr)
+                    return 1
+                save(self.pending, {"generation": generation})
+                try:
+                    with change_lock(self.private, "record", 5):
+                        record = self.read()
+                        if (
+                            not INVOCATION.fullmatch(parent)
+                            or record.get("parent") != parent
+                            or record.get("state") != "selecting"
+                        ):
+                            raise ValueError("no current supervisor")
+                        self.write(dict(record, state="pending", unit=unit))
+                except (OSError, ValueError, CirraError):
+                    print("Running backup without matching recovery evidence", file=sys.stderr)
+                child = run(["systemctl", "start", unit], check=False, timeout=BACKUP_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                print("Backup outcome unconfirmed. Reconcile before retrying.", file=sys.stderr)
+                return 1
             try:
                 self.finish(parent, unit, child.returncode)
             except (OSError, ValueError, CirraError):
                 print("Backup ended without matching payload evidence", file=sys.stderr)
+            if not child.returncode:
+                self.pending.unlink(missing_ok=True)
             return child.returncode
 
     def finish(self, parent, unit, returncode):
@@ -141,7 +181,9 @@ def main(args):
     elif args == ["resolve"]:
         if obs.recovered(invocation):
             subprocess.run(
-                ["systemctl", "start", "cirra-health-resolve@private-backup.service"], check=True
+                ["systemctl", "start", "cirra-health-resolve@private-backup.service"],
+                check=True,
+                timeout=CONTROL_TIMEOUT,
             )
     elif len(args) == 2 and args[0] == "run":
         return obs.start(args[1], invocation)

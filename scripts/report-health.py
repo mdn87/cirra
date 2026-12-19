@@ -7,22 +7,22 @@ import json
 import os
 import re
 import socket
+import ssl
 import stat
 import threading
 import time
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
+from cirra import traffic
+from cirra.audit_reads import DEFAULT_PORT
 from cirra.audits import repository_key
 from cirra.health import DEFAULT_HEARTBEAT_AGE, check
+from cirra.quorum import Quorum
 from cirra.service_config import load_service
 
 MAX_URL_BYTES = 2048
 MAX_RESPONSE_BYTES = 4096
-PRIVATE_NETWORKS = tuple(
-    ipaddress.ip_network(value)
-    for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "::1/128")
-)
 
 
 def systemd_credential(path, info):
@@ -76,15 +76,22 @@ def read_push_url(path):
         raise ValueError("invalid heartbeat destination")
     if parts.scheme == "http":
         address = ipaddress.ip_address(parts.hostname)
-        if not any(address in network for network in PRIVATE_NETWORKS):
-            raise ValueError("plaintext heartbeat requires a private literal IP address")
+        if not address.is_loopback or "%" in parts.hostname:
+            raise ValueError("non-loopback heartbeats require HTTPS")
     return parts
 
 
-def push(parts, healthy, timeout):
+def push(parts, healthy, timeout, trust=None):
     """No redirects, retries, response echo or unbounded response body."""
-    client = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-    connection = client(parts.hostname, parts.port, timeout=timeout)
+    if parts.scheme == "https":
+        context = ssl.create_default_context(cafile=trust)
+        connection = http.client.HTTPSConnection(
+            parts.hostname, parts.port, timeout=timeout, context=context
+        )
+    elif parts.scheme == "http" and ipaddress.ip_address(parts.hostname).is_loopback:
+        connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+    else:
+        raise ValueError("non-loopback heartbeats require HTTPS")
     timer = None
     deadline = time.monotonic() + timeout
     try:
@@ -117,6 +124,48 @@ def push(parts, healthy, timeout):
         connection.close()
 
 
+def reader_latency():
+    connection = http.client.HTTPConnection("127.0.0.1", DEFAULT_PORT, timeout=2)
+    try:
+        connection.request("GET", "/healthz")
+        response = connection.getresponse()
+        value = response.getheader("X-Cirra-Latency")
+        if response.status == 200 and value in ("ok", "slow", "warming", "overflow"):
+            return value
+        return "unavailable"
+    finally:
+        connection.close()
+
+
+def collect_traffic(health, policy):
+    """Missing measurements are warnings. Only sustained slow service raises an alert."""
+    try:
+        page, more = Quorum(policy).scan(traffic.PREFIX, limit=96)
+        if more:
+            raise ValueError("unexpected traffic keys")
+        measured = traffic.summarize(page, time.time())
+    except Exception:
+        health["warnings"].append({"kind": "webhook_metrics_unavailable"})
+    else:
+        health["webhook_traffic"] = measured
+        if any(any(measured[k]["missing_intervals"]) for k in ("today", "previous_day")):
+            health["warnings"].append({"kind": "webhook_metrics_incomplete"})
+        if measured["slow_routes"] and health["recovery_metrics"]["worker_state"] == "running":
+            health["problems"].append({"kind": "webhook_p99"})
+            health["healthy"] = False
+    if policy.node == policy.preferred_node:  # Only Linux hosts the local audit reader.
+        try:
+            latency = reader_latency()
+        except (OSError, http.client.HTTPException):
+            latency = "unavailable"
+        health["audit_read_latency"] = latency
+        if latency == "slow":
+            health["problems"].append({"kind": "audit_read_p99"})
+            health["healthy"] = False
+        elif latency != "ok":
+            health["warnings"].append({"kind": "audit_read_metrics_" + latency})
+
+
 def evaluate(args):
     policies = None
     config = None
@@ -133,13 +182,16 @@ def evaluate(args):
                 )
                 age = route.policy.audit.max_age_days
                 policies[key] = min(policies.get(key, age), age)
-    return check(
+    health = check(
         args.state_dir,
         max_heartbeat_age=args.max_heartbeat_age,
         audit_policies=policies,
         service_config=config,
         include_metrics=True,
     )
+    if config is not None and config.coordination is not None:
+        collect_traffic(health, config.coordination)
+    return health
 
 
 def run(args):
@@ -158,6 +210,9 @@ def run(args):
         "host_heartbeat": "failed",
         "active_heartbeat": "skipped",
     }
+    for key in ("storage_metrics", "webhook_traffic", "audit_read_latency"):
+        if key in health:
+            result[key] = health[key]
     # A stale running status must not keep the shared monitor alive. A standby
     # sends only its own host heartbeat; it can never overwrite active health.
     active = role == "running" and not {"heartbeat", "coordination"}.intersection(problems)
@@ -167,7 +222,15 @@ def run(args):
     for name, path in destinations:
         result[name] = "failed"
         try:
-            push(read_push_url(path), health["healthy"], args.timeout)
+            trust = (
+                args.service_config.with_name("monitoring-ca.pem") if args.service_config else None
+            )
+            push(
+                read_push_url(path),
+                health["healthy"],
+                args.timeout,
+                trust if trust is not None and trust.exists() else None,
+            )
             result[name] = "sent"
         except Exception:
             pass  # Neither credential URLs nor provider response text enter logs.

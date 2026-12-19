@@ -2,7 +2,7 @@
 Description=Deliver pending Cirra notifications for %i
 ConditionPathExists=/srv/lugos/state/glas/cirra-health/%i.json
 StartLimitIntervalSec=5min
-StartLimitBurst=4
+StartLimitBurst=12
 
 [Service]
 Type=oneshot
@@ -26,4 +26,7 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 LoadCredentialEncrypted=glas-bws-token:/etc/credstore.encrypted/glas-lugos-host-runtime
 ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/cirra-ha/incident.pyz deliver %i
 Restart=on-failure
-RestartSec=30s
+# The persisted head controls retry spacing. Never restart quarantined work.
+RestartSec=2s
+RestartPreventExitStatus=78
+TimeoutStartSec=20min

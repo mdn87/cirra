@@ -30,7 +30,9 @@ def test_refresh_needs_its_own_success(tmp_path):
     assert "standby refresh" in outbox[0]["title"].lower()
 
 
-def test_failed_transport_preserves_order_and_id(tmp_path):
+def test_failed_transport_preserves_order_and_id(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(incidents.time, "time", lambda: now[0])
     attempts = []
 
     def broken(event):
@@ -39,6 +41,7 @@ def test_failed_transport_preserves_order_and_id(tmp_path):
 
     with pytest.raises(OSError):
         incidents.transition(tmp_path, "alert", "private-backup", send=broken)
+    now[0] += 15  # The first retry is deliberately deferred.
     incidents.transition(tmp_path, "resolve", "private-backup", send=attempts.append)
     assert [v["type"].split(".")[-1] for v in attempts] == ["requested", "requested", "resolved"]
     assert attempts[0]["id"] == attempts[1]["id"]

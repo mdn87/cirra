@@ -86,7 +86,7 @@ def test_coordinated_health_keeps_using_shared_admission(receiver, monkeypatch):
     # A shared receiver admits to quorum, independently of local review slots.
     receiver.queue.slots.record(1)
     calls = []
-    shared = SimpleNamespace(check=lambda: calls.append("checked"))
+    shared = SimpleNamespace(check_admission=lambda: calls.append("checked"))
     receiver.shared_inbox = shared
     monkeypatch.setattr(receiver, "intake", lambda: shared)
     assert get(receiver)[0] == 200 and calls == ["checked"]

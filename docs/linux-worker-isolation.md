@@ -33,6 +33,14 @@ require the [same release and managed pin update on both hosts](ha-deployment.md
 Only the Mac stages inputs through the dedicated Colima share. Linux keeps
 the per-run input directory under its private state.
 
+On both hosts, inspect the private attempt's `container.log` for failures. It
+combines Docker's stdout and stderr from the last 200 lines under one 128 KiB
+limit. If retrieval fails or exceeds the limit, the file records that fact.
+The execution receipt records the file path and SHA-256 digest. Treat the
+contents as untrusted repository output and keep them off provider checks
+and incident messages. This capture change affects the observer definition.
+Stage and check the pins from the exact release revision on both hosts.
+
 ## Privilege boundary
 
 The override clears the old Docker dependency and operator-home mounts. It

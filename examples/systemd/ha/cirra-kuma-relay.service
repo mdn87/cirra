@@ -1,0 +1,43 @@
+[Unit]
+Description=Cirra TLS heartbeat relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+LoadCredential=allowed:/etc/cirra-monitoring/relay/allowed
+LoadCredential=server.key:/etc/cirra-monitoring/relay/server.key
+LoadCredential=server.crt:/etc/cirra-monitoring/relay/server.crt
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/cirra-kuma-relay.py --bind __BIND__ --allow __LINUX__ --allow __MAC__
+Restart=on-failure
+RestartSec=5s
+StandardOutput=null
+StandardError=null
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1 __LINUX__ __MAC__
+LimitNOFILE=64
+TasksMax=32
+MemoryMax=96M
+
+[Install]
+WantedBy=multi-user.target

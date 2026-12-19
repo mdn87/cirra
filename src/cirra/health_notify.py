@@ -31,7 +31,9 @@ def journal_detail():
         return ""
     if result.returncode or not isinstance(health, dict) or health.get("healthy") is not False:
         return ""
-    return diagnostic[-900:]
+    # Keep per-route telemetry and storage figures inside the service journal.
+    public = {key: health[key] for key in ("healthy", "problems", "warnings") if key in health}
+    return json.dumps(public)[:900]
 
 
 class SameHostHTTPConnection(http.client.HTTPConnection):
@@ -113,6 +115,10 @@ def notify(mode, marker):
     print(f"{mode} posted: HTTP {status}")
 
 
+class PermanentRejection(ValueError):
+    """The receiver rejected the request and retrying unchanged will not help."""
+
+
 def post_event(event, token, conn=None):
     if not token:
         raise ValueError("missing LUGOS_EVENT_AUTH_TOKEN")
@@ -128,6 +134,8 @@ def post_event(event, token, conn=None):
         status = conn.getresponse().status
     finally:
         conn.close()
+    if 400 <= status < 500 and status not in (408, 409, 425, 429):
+        raise PermanentRejection(f"event receiver returned HTTP {status}")
     if not 200 <= status < 300:
         raise ValueError(f"event receiver returned HTTP {status}")
     return status

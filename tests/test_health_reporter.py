@@ -204,6 +204,10 @@ def test_timeout_bounds_wait_for_response_body(reporter, kuma, tmp_path):
     "url",
     [
         f"http://example.com/api/push/{TOKEN}",
+        f"http://10.0.1.2:3001/api/push/{TOKEN}",
+        f"http://192.168.2.1/api/push/{TOKEN}",
+        f"http://172.31.0.2/api/push/{TOKEN}",
+        f"http://[::ffff:10.0.1.2]/api/push/{TOKEN}",
         f"http://8.8.8.8/api/push/{TOKEN}",
         f"ftp://127.0.0.1/api/push/{TOKEN}",
         f"https://user:password@example.com/api/push/{TOKEN}",

@@ -4,6 +4,7 @@ import ipaddress
 import json
 import os
 import plistlib
+import runpy
 import shutil
 import socket
 import sqlite3
@@ -234,6 +235,57 @@ def approved(monkeypatch):
     value = "sftp:synthetic:/enrolled-cirra"
     monkeypatch.setenv("RESTIC_REPOSITORY", value)
     monkeypatch.setenv("CIRRA_APPROVED_BACKUP_REPOSITORY", value)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux systemd adapter")
+def test_clean_backup_adapter_and_restore(tmp_path, monkeypatch):
+    script = Path(__file__).resolve().parents[1] / "scripts/run-coordinated-backup.py"
+    backup = runpy.run_path(str(script))["backup"]
+    version = digest("synthetic version")
+    fresh, owner = fixture(tmp_path)
+    state = tmp_path / "current.restores" / version
+    state.parent.mkdir()
+    fresh.rename(state)
+    (tmp_path / "current").symlink_to(state)
+    credentials = tmp_path / f"cirra-private-backup@{version}.service"
+    credentials.mkdir()
+    monkeypatch.setitem(backup.__globals__, "STATE", tmp_path)
+    monkeypatch.setitem(backup.__globals__, "MOUNTS", tmp_path)
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
+    with pytest.raises(ValueError, match="wrong unit"):
+        backup(version, HOST)
+    with pytest.raises(ValueError, match="identity"):
+        backup("../other", HOST)
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(credentials))
+    values = {
+        "witness": KEY,
+        "repository": b"RESTIC_REPOSITORY=sftp:synthetic:/enrolled-cirra",
+        "approval": b"CIRRA_APPROVED_BACKUP_REPOSITORY=sftp:synthetic:/enrolled-cirra",
+    }
+    for name, value in values.items():
+        (credentials / name).write_bytes(value)
+    with pytest.raises(ValueError, match="metadata"):
+        backup(version, HOST)
+    # Model only the native credential mount and off-host repository. Run the
+    # real adapter, private CLI, capture and independent restore on new state.
+    monkeypatch.setitem(backup.__globals__, "read_native", lambda f: values[f.name])
+    repo = Repository()
+    monkeypatch.setattr(transfer, "_restic", repo.command)
+    monkeypatch.setenv("RESTIC_REPOSITORY", "")
+    monkeypatch.setenv("CIRRA_APPROVED_BACKUP_REPOSITORY", "")
+    monkeypatch.setitem(
+        backup.__globals__, "_cli", lambda a: transfer._cli(a + ["--wait-seconds", "0"])
+    )
+    assert backup(version, HOST)["status"] == "waiting_for_worker_capture"
+    with change_lock(state / "queue" / "locks", "worker", 0):
+        receipt = transfer.capture_requested(state, owner, lambda: KEY)
+    assert backup(version, HOST)["status"] == "waiting_for_worker_receipt"
+    with change_lock(state / "queue" / "locks", "worker", 0):
+        assert transfer.capture_requested(state, owner, lambda: KEY) == receipt
+    assert backup(version, HOST)["status"] == "current"
+    archive = tmp_path / "scratch.zip"
+    assert transfer.fetch_latest(HOST, archive, KEY)["status"] == "fetched"
+    assert transfer.restore_into(archive, tmp_path / "scratch-restore", KEY) == receipt
 
 
 def test_retry_after_upload_and_independent_restore_before_elected_receipt(tmp_path, monkeypatch):

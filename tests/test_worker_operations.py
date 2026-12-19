@@ -140,7 +140,7 @@ def test_preflight_refusal_defers_shared_reader_but_keeps_healthy_route_moving(t
 
     first = work_once(config, queue, process)
     assert first["state"] == ("retry" if limited else "attention")
-    assert queue.usage()["attempts"] == 0
+    assert queue.usage()["attempts"] == first["attempts"] == 0
     assert work_once(config, queue, process)["route"] == "healthy"
     assert queue.usage()["attempts"] == 1
     assert work_once(config, queue, process) is None
@@ -158,6 +158,81 @@ def test_preflight_refusal_defers_shared_reader_but_keeps_healthy_route_moving(t
         == 2
     )
     assert seen == ["healthy"]
+
+
+@pytest.mark.parametrize("limited", [True, False])
+def test_repeated_preflight_failures_survive_restart_and_escalate(tmp_path, monkeypatch, limited):
+    target = route()
+    config = SimpleNamespace(
+        routes={target.name: target},
+        max_attempts=1,
+        retry_seconds=30,
+        max_retry_seconds=300,
+        max_jobs_per_day=1,
+    )
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr("cirra.worker.random.uniform", lambda low, high: 1.1)
+    queue = Queue(tmp_path)
+    identifier = queue.enqueue(target, hint("preflight"))["job_id"]
+    job = queue.pending()[0]
+    job.pop("preflight_failures")  # Pre-upgrade job, with an existing quota sequence.
+    job["budget_sequence"] = 12
+    queue.save(job)
+
+    def refusal(*_):
+        with using_reader(preflight=True):
+            if limited:
+                raise ProviderRateLimited("provider quota", reset)
+            raise ReadUnavailable("reader offline")
+
+    for count in range(1, 7):
+        reset = now + (7200 if count == 3 else 1)
+        queue = Queue(tmp_path)
+        job = work_once(config, queue, refusal)
+        assert job["state"] == ("retry" if count < 6 else "attention")
+        assert job["attempts"] == queue.usage()["attempts"] == 0
+        delay = min((30 if limited else 60) * 2 ** (count - 1) * 1.1, 300)
+        expected = max(now + delay, reset) if limited else now + delay
+        assert abs(job["not_before"] - expected) < 0.001
+        assert queue.cooldown(queue.reader_key(target)) == job["not_before"]
+        assert queue.status()[0]["preflight_failures"] == count
+        assert not queue.pending()
+        now = job["not_before"] + 1
+
+    assert work_once(config, queue, refusal) is None
+    heartbeat(queue)
+    assert any(
+        p["kind"] == "attention" and "preflight failed 6 times" in p["detail"]
+        for p in check(tmp_path)["problems"]
+    )
+    restarted = queue.requeue(identifier, target, "reader recovered")
+    assert restarted["preflight_failures"] == 0 and restarted["budget_sequence"] == 12
+    assert work_once(config, queue, lambda *_: {"state": "done"})["state"] == "done"
+    assert queue.usage()["attempts"] == 1
+
+
+def test_started_work_breaks_preflight_streak_and_bad_count_is_unreadable(tmp_path):
+    target, queue = route(), Queue(tmp_path)
+    config = SimpleNamespace(
+        routes={target.name: target}, max_attempts=2, retry_seconds=1, max_jobs_per_day=2
+    )
+    queue.enqueue(target, hint("preflight"))
+    job = queue.pending()[0]
+    job["preflight_failures"] = 5
+    queue.save(job)
+
+    def started(*_):
+        with using_reader():
+            raise ReadUnavailable("after execution")
+
+    job = work_once(config, queue, started)
+    assert job["state"] == "retry" and job["preflight_failures"] == 0
+    assert job["attempts"] == queue.usage()["attempts"] == 1
+    for invalid in (-1, True, "5"):
+        job["preflight_failures"] = invalid
+        queue.save(job)
+        assert queue.scan() == ([], [job["id"] + ".json"])
 
 
 @pytest.mark.parametrize("failure", [ProviderAccessDenied, ReadUnavailable])
@@ -225,7 +300,7 @@ def test_wrong_repository_stops_its_job_without_retrying_or_pausing_a_shared_rea
         queue.enqueue(target, hint(target.name))
     job = work_once(config, queue, Processor(tmp_path, lambda _: "reader", None))
     assert job["state"] == "attention" and "identity" in job["error"]
-    assert queue.usage()["attempts"] == 0
+    assert queue.usage()["attempts"] == job["attempts"] == 0
     assert [j["route"] for j in queue.pending(config.routes)] == ["healthy"]
 
 

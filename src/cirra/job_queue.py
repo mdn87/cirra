@@ -225,6 +225,7 @@ class Queue:
                 "hint": hint,
                 "state": "queued",
                 "attempts": 0,
+                "preflight_failures": 0,
                 "not_before": 0,
                 "accepted_at": utc_now(),
                 "updated_at": utc_now(),
@@ -249,6 +250,8 @@ class Queue:
             or job.get("state") not in ("queued", "running", "retry", *TERMINAL_REVIEW)
             or type(job.get("attempts")) is not int
             or job["attempts"] < 0
+            or type(job.get("preflight_failures", 0)) is not int
+            or job.get("preflight_failures", 0) < 0
             or type(job.get("budget_sequence", 0)) is not int
             or job.get("budget_sequence", 0) < 0
             or type(job.get("not_before")) not in (int, float)
@@ -416,6 +419,7 @@ class Queue:
                 **job,
                 "state": "queued",
                 "attempts": 0,
+                "preflight_failures": 0,
                 "not_before": 0,
                 "route_digest": route.digest,
                 "reader_backoff": self.reader_key(route),
@@ -450,7 +454,17 @@ class Queue:
         return [
             {
                 key: job.get(key)
-                for key in ("id", "route", "state", "attempts", "updated_at", "result", "error")
+                for key in (
+                    "id",
+                    "route",
+                    "state",
+                    "attempts",
+                    "preflight_failures",
+                    "not_before",
+                    "updated_at",
+                    "result",
+                    "error",
+                )
             }
             for job in jobs
         ]

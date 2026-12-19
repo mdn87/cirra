@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from cirra import __version__
+from cirra import __version__, traffic
 from cirra.audit_read_snapshot import Snapshot
 from cirra.domain import CirraError, canonical, digest
 from cirra.store import SCHEMA_VERSION
@@ -180,8 +180,35 @@ class AuditReadServer(ThreadingHTTPServer):
         self.store_path = self.state_dir / "cirra.sqlite3"
         self.slots = threading.BoundedSemaphore(16)
         self.snapshot = Snapshot(self.state_dir, self.connect)
+        self.durations = traffic.Windows(3600, 10000)
+        self.previous_hour = None
+        self.latency = "warming"
         self.request_context = threading.local()
         super().__init__(address, ReadHandler)
+
+    def service_actions(self):
+        batch = self.durations.close()
+        if batch is None:
+            if self.previous_hour and self.previous_hour[0] != self.durations.current - 1:
+                self.previous_hour = None
+                self.latency = "warming"
+            return
+        hour, rows = batch
+        metrics = traffic.percentiles(rows or [])
+        prior = self.previous_hour
+        slow = traffic.sustained(prior[1], metrics, 1000) if prior and prior[0] == hour - 1 else []
+        self.previous_hour = hour, metrics
+        self.latency = "overflow" if rows is None else "slow" if slow else "ok"
+        log_line(
+            {
+                "event": "audit_read_latency",
+                "level": "warning" if slow or rows is None else "info",
+                "start": datetime.fromtimestamp(hour * 3600, UTC).isoformat(),
+                "routes": metrics,
+                "status": self.latency,
+                "slow_routes": slow,
+            }
+        )
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
@@ -209,6 +236,9 @@ class AuditReadServer(ThreadingHTTPServer):
                     level = "error"
                 elif context.outcome == "disconnected":
                     level = "warning"
+                duration = round(1000 * (time.monotonic() - started), 2)
+                if context.route in ("audit", "audits", "gate") and context.status != 401:
+                    self.durations.record((context.route, duration))
                 log_line(
                     {
                         "event": "audit_read",
@@ -217,7 +247,7 @@ class AuditReadServer(ThreadingHTTPServer):
                         "method": context.method,
                         "route": context.route,
                         "request_id": context.id,
-                        "duration_ms": round(1000 * (time.monotonic() - started), 2),
+                        "duration_ms": duration,
                         "status": context.status,
                         "outcome": context.outcome,
                     }
@@ -414,6 +444,8 @@ class ReadHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
+        if status == 200 and self.path == "/healthz":
+            self.send_header("X-Cirra-Latency", self.server.latency)
         if status == 401:
             self.send_header("WWW-Authenticate", 'Bearer realm="cirra-audit-reads"')
         if allow:

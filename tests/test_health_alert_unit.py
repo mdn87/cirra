@@ -111,7 +111,14 @@ def test_alert_and_recovery_delivery_cycle(unit, receiver, monkeypatch):
 
 def test_event_body_uses_the_service_diagnostic_without_systemd_manager_messages(monkeypatch):
     diagnostic = '{"healthy": false, "problems": [{"kind": "backup", "detail": "backup is stale"}]}'
-    lines = iter([diagnostic, '{"healthy": true}', "unstructured service error"])
+    private = json.dumps(
+        {
+            **json.loads(diagnostic),
+            "storage_metrics": {"private": 1},
+            "webhook_traffic": {"route": "private"},
+        }
+    )
+    lines = iter([private, '{"healthy": true}', "unstructured service error"])
     monkeypatch.setenv("MONITOR_INVOCATION_ID", "1" * 32)
 
     def journal(argv, **kwargs):
@@ -138,8 +145,8 @@ def test_managed_incident_delivers_the_bundled_contract_to_a_fixture(receiver, t
     installer = Path(__file__).resolve().parents[1] / "scripts/install-incident-wiring.py"
     archive = tmp_path / "incident.pyz"
     archive.write_bytes(runpy.run_path(str(installer))["bundle"]())
-    statuses.extend([202, 202])
-    for mode in ("alert", "resolve"):
+    statuses.extend([202, 202, 403, 429])
+    for mode, expected in (("alert", 0), ("resolve", 0), ("alert", 78), ("alert", 1)):
         event = incidents.make_event("standby-refresh", mode, "credential setup failed")
         result = subprocess.run(
             [sys.executable, "-I", "-B", str(archive), "post", mode],
@@ -149,10 +156,15 @@ def test_managed_incident_delivers_the_bundled_contract_to_a_fixture(receiver, t
             text=True,
             check=False,
         )
-        assert result.returncode == 0 and not result.stdout and not result.stderr
+        assert result.returncode == expected
+        assert "fixture-bearer" not in result.stdout + result.stderr
+        if expected == 0:
+            assert not result.stdout and not result.stderr
     assert [payload["type"].split(".")[-1] for _, _, payload in received] == [
         "requested",
         "resolved",
+        "requested",
+        "requested",
     ]
     assert all(auth == "Bearer fixture-bearer" for _, auth, _ in received)
     assert all(

@@ -65,6 +65,8 @@ BASELINE_INDEX = (
     "CREATE INDEX IF NOT EXISTS audits_repository_baseline ON audits(repository_key, completed_at) "
     "WHERE tier='full' AND state='complete' AND scope='repository'"
 )
+REPORT_INDEX = "CREATE INDEX IF NOT EXISTS reports_by_run ON reports(run_id, sequence)"
+LATEST_REPORT = "SELECT body FROM reports WHERE run_id=? ORDER BY sequence DESC LIMIT 1"
 
 
 class Store:
@@ -104,6 +106,7 @@ class Store:
                 connection.execute(f"PRAGMA user_version={version}")
             if version >= 3:
                 connection.execute(BASELINE_INDEX)
+                connection.execute(REPORT_INDEX)
 
     @contextmanager
     def connection(self):
@@ -338,7 +341,7 @@ class Store:
     def latest_report(self, run_id):
         with self.connection() as connection:
             row = connection.execute(
-                "SELECT body FROM reports WHERE run_id=? ORDER BY sequence DESC LIMIT 1",
+                LATEST_REPORT,
                 (run_id,),
             ).fetchone()
         if row is None:

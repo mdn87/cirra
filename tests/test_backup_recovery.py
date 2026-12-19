@@ -158,3 +158,42 @@ def test_invalid_public_correlation_falls_back_to_the_observed_failure(tmp_path)
         run=lambda cmd, **kw: CompletedProcess(cmd, 0, ""),
     )
     assert diagnostic == "cirra-private-backup.service failed"
+
+
+def test_supervisor_timeout_requires_settled_unit_before_next_start(tmp_path):
+    import subprocess
+
+    obs = context(tmp_path)
+    obs.begin(PARENT)
+    starts = []
+    states = iter([("activating", ""), ("inactive", "44"), ("inactive", "")])
+
+    def manager(cmd, **kwargs):
+        if cmd[1] == "start":
+            starts.append(cmd[2])
+            assert 1500 < kwargs["timeout"] <= 1620
+            if len(starts) == 1:
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return CompletedProcess(cmd, 0)
+        assert cmd[1] == "show" and kwargs["timeout"] <= 30
+        assert cmd[-1] == f"cirra-private-backup@{GEN}.service"
+        active, job = next(states)
+        return CompletedProcess(cmd, 0, f"LoadState=loaded\nActiveState={active}\nJob={job}\n")
+
+    assert obs.start(GEN, PARENT, run=manager) != 0
+    assert not obs.recovered(PARENT)
+    for digit, expected in [("3", 1), ("4", 1), ("5", 2)]:
+        invocation = digit * 32
+        obs.begin(invocation)
+        obs.start("b" * 64, invocation, run=manager)
+        assert len(starts) == expected
+
+
+def test_backup_resolution_has_its_own_short_deadline(monkeypatch):
+    calls = []
+    monkeypatch.setattr(backup.Observation, "recovered", lambda self, invocation: True)
+    monkeypatch.setattr(backup.subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw)))
+    assert backup.main(["resolve"]) == 0
+    [(cmd, kwargs)] = calls
+    assert cmd == ["systemctl", "start", "cirra-health-resolve@private-backup.service"]
+    assert 0 < kwargs["timeout"] <= 30 and kwargs["check"]

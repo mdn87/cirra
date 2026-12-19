@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -30,6 +31,85 @@ AUDIT_BACKLOG_AGE = 48 * 3600
 RECOVERY_CACHE_MAX_BYTES = 2 * 1024**3
 RECOVERY_CACHE_HASH_SECONDS = 10
 RECOVERY_RECEIPT_MAX_BYTES = 4096
+STORAGE_SCAN_SECONDS = 30
+
+
+def _file_bytes(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return None
+    return info.st_size if stat.S_ISREG(info.st_mode) else None
+
+
+def _retained_storage(root):
+    """Opt-in metadata scan. Keep filesystem work outside SQLite read transactions."""
+    deadline = time.monotonic() + STORAGE_SCAN_SECONDS
+    totals = {"observer_logs": {"count": 0, "bytes": 0}}
+    for name in (
+        "queue/deliveries",
+        "queue/completed",
+        "audit-queue/latest",
+        "ci",
+        "observer",
+        "publication",
+        "review-gates",
+        "audit-publication",
+    ):
+        directory = root / name
+        totals[name] = {"count": 0, "bytes": 0}
+        if directory.resolve() != directory:
+            raise CirraError("storage inventory requires real directories")
+        try:
+            entries = os.scandir(directory)
+        except FileNotFoundError:
+            continue
+        with entries:
+            for entry in entries:
+                if time.monotonic() > deadline:
+                    raise CirraError("storage inventory timed out")
+                if entry.name.endswith(".json"):
+                    group = totals[name]
+                    info = entry.stat(follow_symlinks=False)
+                elif name == "observer" and re.fullmatch("[a-f0-9]{64}-[a-f0-9]{32}", entry.name):
+                    attempt = directory / entry.name
+                    if attempt.resolve() != attempt:
+                        raise CirraError("storage inventory requires real directories")
+                    group = totals["observer_logs"]
+                    try:
+                        info = (attempt / "container.log").lstat()
+                    except FileNotFoundError:
+                        continue  # An interrupted or running attempt may have no log.
+                else:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    raise CirraError("storage inventory requires regular files")
+                group["count"] += 1
+                group["bytes"] += info.st_size
+
+    for name in ("reports", "audit_reports"):
+        totals[name] = {"count": 0, "bytes": 0}
+    database = root / "cirra.sqlite3"
+    if _file_bytes(database) is None:
+        raise CirraError("cannot measure retained reports")
+    if database.exists():
+        with Store(root, readonly=True).connection() as connection:
+            deadline = min(deadline, time.monotonic() + 2)
+            connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+            for name, table, column in (
+                ("reports", "reports", "body"),
+                ("audit_reports", "audits", "report_json"),
+            ):
+                count, size = connection.execute(
+                    f"SELECT COUNT(*), COALESCE(SUM(length(CAST({column} AS BLOB))), 0) "
+                    f"FROM {table} WHERE {column} IS NOT NULL"
+                ).fetchone()
+                totals[name] = {"count": count, "bytes": size}
+    if time.monotonic() > deadline:
+        raise CirraError("storage inventory timed out")
+    return totals
 
 
 def queue_metrics(queue, *, now=None, scanned=None, history=True):
@@ -367,6 +447,25 @@ def _recovery_metrics(queue, status, now, service_config=None):
     return result
 
 
+def _latest_baselines(connection, keys):
+    """Fetch one indexed winner per repository without loading historical reports."""
+    if not keys:
+        return {}
+    if len(keys) > 256:
+        raise CirraError("audit health repository limit exceeded")
+    values = ", ".join("(?)" for _ in keys)
+    rows = connection.execute(
+        f"WITH requested(key) AS (VALUES {values}) "
+        "SELECT a.repository_key, a.attempt_id, a.completed_at FROM requested "
+        "JOIN audits AS a ON a.rowid = ("
+        "SELECT rowid FROM audits WHERE repository_key=requested.key "
+        "AND tier='full' AND state='complete' AND scope='repository' "
+        "ORDER BY completed_at DESC, rowid DESC LIMIT 1)",
+        keys,
+    )
+    return {row["repository_key"]: row for row in rows}
+
+
 def _audit_metrics(root, jobs, now, policies):
     """Read-only operational visibility; audit delay never changes availability."""
     warnings = []
@@ -391,6 +490,7 @@ def _audit_metrics(root, jobs, now, policies):
     baselines = []
     keys = list(policies or {})
     try:
+        latest = {}
         if (root / "cirra.sqlite3").exists():
             with Store(root, readonly=True).connection() as connection:
                 deadline = time.monotonic() + 2
@@ -402,18 +502,8 @@ def _audit_metrics(root, jobs, now, policies):
                             "SELECT DISTINCT repository_key FROM audits LIMIT 257"
                         )
                     ]
-                if len(keys) > 256:
-                    raise CirraError("audit health repository limit exceeded")
-                for key in keys:
-                    row = connection.execute(
-                        "SELECT attempt_id, completed_at FROM audits WHERE repository_key=? "
-                        "AND tier='full' AND state='complete' AND scope='repository' "
-                        "ORDER BY completed_at DESC, rowid DESC LIMIT 1",
-                        (key,),
-                    ).fetchone()
-                    baselines.append(_baseline_age(key, row, now, policies))
-        else:
-            baselines = [_baseline_age(key, None, now, policies) for key in keys]
+                latest = _latest_baselines(connection, keys)
+        baselines = [_baseline_age(key, latest.get(key), now, policies) for key in keys]
         for baseline in baselines:
             if baseline["overdue"]:
                 warnings.append(
@@ -471,6 +561,7 @@ def check(
     attention_window=DEFAULT_ATTENTION_WINDOW,
     now=None,
     include_metrics=False,
+    measure_storage=False,
     audit_policies=None,
     service_config=None,
 ):
@@ -553,7 +644,8 @@ def check(
     except (CirraError, OSError, TypeError, ValueError, KeyError):
         problems.append({"kind": "metrics", "detail": "unreadable queue operations records"})
     disk = shutil.disk_usage(root)
-    if disk.free < min(disk.total // 20, 1024**3):
+    reserve = min(disk.total // 20, 1024**3)
+    if disk.free < reserve:
         problems.append(
             {"kind": "disk", "detail": "state storage has less than its free-space reserve"}
         )
@@ -613,10 +705,27 @@ def check(
         result["queue_metrics"] = metrics
         result["audit_metrics"] = audit_metrics
         result["recovery_metrics"] = recovery
+    if include_metrics or measure_storage:
+        result["storage_metrics"] = {
+            "observed_at": now.isoformat(),
+            "total_bytes": disk.total,
+            "free_bytes": disk.free,
+            "reserve_bytes": reserve,
+            "database_bytes": _file_bytes(root / "cirra.sqlite3"),
+            "wal_bytes": _file_bytes(root / "cirra.sqlite3-wal"),
+        }
+    if measure_storage:
+        try:
+            result["storage_metrics"]["retained"] = _retained_storage(root)
+        except (CirraError, OSError, RuntimeError, sqlite3.Error):
+            result["storage_metrics"]["retained"] = None
+            warnings.append({"kind": "storage", "detail": "retained evidence scan incomplete"})
     return result
 
 
-def main(state_dir, max_heartbeat_age, attention_window, service_config=None):
+def main(
+    state_dir, max_heartbeat_age, attention_window, service_config=None, *, measure_storage=False
+):
     policies = None
     if service_config is not None:
         policies = {}
@@ -635,6 +744,7 @@ def main(state_dir, max_heartbeat_age, attention_window, service_config=None):
         max_heartbeat_age=max_heartbeat_age,
         attention_window=attention_window,
         include_metrics=True,
+        measure_storage=measure_storage,
         audit_policies=policies,
         service_config=service_config,
     )

@@ -16,9 +16,15 @@ job records or reclaim completed work. A full queue, pending legacy census,
 invalid capacity record or failed storage probe produces 503. A later successful
 check returns 200 without restarting the receiver.
 
-Coordinated mode keeps using the shared admission check. Its receiver can accept
-work into quorum while its local worker is on standby or paused. Monitor the
-worker and recovery evidence separately.
+Coordinated mode checks the shared policy and pending count in quorum. A
+missing, invalid or full counter returns 503. The check neither reserves a slot
+nor prevents the worker from draining a full queue. A receiver with capacity
+can accept work while its local worker is on standby or paused.
+
+Use `GET /livez` for process liveness during deployment. It can succeed while
+admission is unavailable. Keep the public readiness probe on `/healthz` and
+monitor [both receivers' traffic](worker-operations.md#scheduled-traffic-report),
+worker progress and recovery evidence separately.
 
 ## Worker health and audit warnings
 
@@ -110,9 +116,26 @@ The Linux service also accepts systemd's root-owned 0440 ACL credentials,
 only inside its declared `/run/credentials/<unit>.service` mount. Ordinary
 group-readable URL files remain refused.
 Symlinks, nonregular files, oversized files, URL credentials and redirects are
-refused. HTTPS is supported with normal certificate verification; plain HTTP is
-limited to literal RFC1918 or loopback addresses. Secret URLs and receiver error
+refused. Non-loopback URLs require HTTPS with server identity verification.
+The publisher uses the system trust store unless the service configuration
+directory contains `monitoring-ca.pem`. That public certificate bundle applies
+only to heartbeat requests. Plain HTTP is limited to loopback IPs.
+Secret URLs and receiver error
 bodies are never logged. No automatic retry can amplify a failing receiver.
+
+For the dedicated LAN relay, install `scripts/kuma-relay.py` as the root-owned
+`/usr/local/libexec/cirra-kuma-relay.py` on the monitoring host. Render
+`examples/systemd/ha/cirra-kuma-relay.service` with the relay's LAN address
+and both reporter source addresses. Provision a dedicated server key, a
+certificate with the relay IP subject alternative name, and an allowlist
+containing one SHA-256 digest per authorized push token under the unit's
+credential paths. Keep these files private. Only the public certificate or its
+issuing CA belongs on the reporters. Verify the certificate from each reporter
+with a direct HTTPS GET to `/healthz` on port 18443 before switching over.
+The relay accepts exact Cirra pushes from those sources and forwards to the
+loopback Kuma listener. Check certificate expiry during monthly maintenance.
+Distribute overlapping trust before renewal, verify both timers and keep the
+previous trust until both hosts acknowledge the change.
 
 The publisher sends `status=up` or `status=down` and requires the receiver's
 successful acknowledgement. This follows [Kuma's push endpoint](https://github.com/louislam/uptime-kuma/blob/master/server/routers/api-router.js).

@@ -49,6 +49,7 @@ from cirra.store import Store
 # Full-audit schedule checks read the default branch head, so they run once an
 # hour; `schedule_days` and `max_age_days` decide whether a check queues work.
 AUDIT_SCHEDULE_SECONDS = 3600
+MAX_PREFLIGHT_FAILURES = 6
 
 
 @contextmanager
@@ -463,6 +464,13 @@ def heartbeat(queue, **extra):
     )
 
 
+def _retry_delay(config, failures, *, minimum=0):
+    return min(
+        max(config.retry_seconds, minimum) * 2 ** (failures - 1) * random.uniform(1, 1.25),
+        getattr(config, "max_retry_seconds", 3600),
+    )
+
+
 def work_once(config, queue, process):
     from cirra.quorum import current_owner
 
@@ -484,6 +492,8 @@ def work_once(config, queue, process):
         )
     elif job["attempts"] >= config.max_attempts:
         job.update(state="attention", error="retry limit reached; inspect the saved job")
+    elif job.get("preflight_failures", 0) >= MAX_PREFLIGHT_FAILURES:
+        job.update(state="attention", error="reader preflight limit reached; inspect the reader")
     else:
         branch_ci = bool(
             job["hint"].get("branch") in getattr(route, "branches", ())
@@ -500,6 +510,9 @@ def work_once(config, queue, process):
             updated_at=utc_now(),
         )
         queue.save(job)
+        # Only a proven transient refusal before work started continues the streak.
+        previous_failures = job.get("preflight_failures", 0)
+        job["preflight_failures"] = 0
         try:
             result = process(route, job["hint"])
             job.update(state=result["state"], result=result)
@@ -509,33 +522,39 @@ def work_once(config, queue, process):
         except ProviderIdentityMismatch as exc:
             if getattr(exc, "before_execution", False):
                 queue.return_unused_attempt(reservation)
+                job["attempts"] -= 1
             job.update(state="attention", error=str(exc))
         except (ProviderAccessDenied, ProviderRateLimited, ReadUnavailable) as exc:
-            until = provider_retry_time(exc, config.retry_seconds)
             preflight = getattr(exc, "before_execution", False)
+            denied = isinstance(exc, ProviderAccessDenied)
+            if preflight and not denied:
+                failures = previous_failures + 1
+                job["preflight_failures"] = failures
+                delay = _retry_delay(
+                    config, failures, minimum=60 if isinstance(exc, ReadUnavailable) else 0
+                )
+                until = max(time.time() + delay, getattr(exc, "retry_at", 0))
+            else:
+                until = provider_retry_time(exc, config.retry_seconds)
             queue.defer_route(
                 route, until, reader=preflight or getattr(exc, "reader_refusal", False)
             )
             if preflight:
                 queue.return_unused_attempt(reservation)
-            if not isinstance(exc, ProviderAccessDenied):
-                if preflight:
-                    job["attempts"] -= 1
-                job.update(
-                    state="retry" if job["attempts"] < config.max_attempts else "attention",
-                    not_before=until,
-                )
-            else:
-                job.update(state="attention")
-            job["error"] = str(exc)
+                job["attempts"] -= 1
+            exhausted = job["preflight_failures"] >= MAX_PREFLIGHT_FAILURES
+            stop = denied or exhausted or job["attempts"] >= config.max_attempts
+            job.update(
+                state="attention" if stop else "retry",
+                not_before=until,
+                error=f"reader preflight failed {MAX_PREFLIGHT_FAILURES} times: {exc}"
+                if exhausted
+                else str(exc),
+            )
         except Exception as exc:  # A bad delivery cannot stop unrelated work.
             job.update(
                 state="retry" if job["attempts"] < config.max_attempts else "attention",
-                not_before=time.time()
-                + min(
-                    config.retry_seconds * 2 ** (job["attempts"] - 1) * random.uniform(1, 1.25),
-                    getattr(config, "max_retry_seconds", 3600),
-                ),
+                not_before=time.time() + _retry_delay(config, job["attempts"]),
                 error=str(exc)
                 if isinstance(exc, CirraError)
                 else f"worker processing failed ({type(exc).__name__})",
@@ -730,6 +749,8 @@ def _work_as_owner(
                                 "route",
                                 "state",
                                 "attempts",
+                                "preflight_failures",
+                                "not_before",
                                 "started_at",
                                 "updated_at",
                                 "attempt_seconds",
