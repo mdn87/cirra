@@ -9,6 +9,11 @@ not prove that an audit has finished or that another host can take over.
 `GET /healthz` on the webhook receiver answers HTTP 200 when the receiver can
 confirm admission readiness, and HTTP 503 with a generic status when it cannot.
 
+The managed deployment uses `/startupz` before moving a connector. It still
+requires the matching quorum policy and a valid counter. A queue exactly at
+capacity may pass startup so paused workers can return and drain it. Older
+receivers return 404 on that path and are checked using `/healthz` instead.
+
 In standalone mode, the receiver checks the bounded queue-slot count and probes
 writes in the state, queue and existing delivery-receipt directories. It waits at
 most 0.2 seconds for the admission lock. It does not enqueue a test job, scan all
@@ -122,6 +127,9 @@ directory contains `monitoring-ca.pem`. That public certificate bundle applies
 only to heartbeat requests. Plain HTTP is limited to loopback IPs.
 Secret URLs and receiver error
 bodies are never logged. No automatic retry can amplify a failing receiver.
+For the dedicated relay, `destination_refused` means the path or token was
+refused (404). `upstream_failed` means the relay could not confirm the update
+with Kuma (502). Other non-success responses use `http`.
 
 For the dedicated LAN relay, install `scripts/kuma-relay.py` as the root-owned
 `/usr/local/libexec/cirra-kuma-relay.py` on the monitoring host. Render

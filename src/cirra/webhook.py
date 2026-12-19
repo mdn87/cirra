@@ -254,7 +254,7 @@ class Handler(BaseHTTPRequestHandler):
             "method": self.command
             if getattr(self, "command", None) in ("GET", "POST")
             else "(other)",
-            "path": path if known or path in ("/healthz", "/livez") else "(other)",
+            "path": path if known or path in ("/healthz", "/livez", "/startupz") else "(other)",
             "duration_ms": round((time.monotonic() - self.started) * 1000, 2),
             "delivery": delivery
             if delivery and re.fullmatch(r"[A-Za-z0-9-]{1,64}", delivery)
@@ -298,18 +298,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/livez":
             return self.respond(200, {"status": "ok"})
-        if self.path == "/healthz":
+        if self.path in ("/healthz", "/startupz"):
             try:
                 if self.server.shared_inbox is not None:
-                    self.server.intake().check_admission()
+                    if self.path == "/startupz":
+                        self.server.intake().check_startup()
+                    else:
+                        self.server.intake().check_admission()
                 else:
                     self.server.check_local_admission()
             except (CirraError, OSError):
                 return self.respond(503, {"status": "admission unavailable"})
-        self.respond(
-            200 if self.path == "/healthz" else 404,
-            {"status": "ok"} if self.path == "/healthz" else {"error": "not found"},
-        )
+            return self.respond(200, {"status": "ok"})
+        self.respond(404, {"error": "not found"})
 
     def do_POST(self):
         route = next(

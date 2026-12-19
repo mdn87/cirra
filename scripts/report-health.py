@@ -81,6 +81,12 @@ def read_push_url(path):
     return parts
 
 
+class RejectedHeartbeat(ValueError):
+    def __init__(self, status):
+        self.reason = {404: "destination_refused", 502: "upstream_failed"}.get(status, "http")
+        super().__init__("heartbeat receiver refused the update")
+
+
 def push(parts, healthy, timeout, trust=None):
     """No redirects, retries, response echo or unbounded response body."""
     if parts.scheme == "https":
@@ -114,7 +120,9 @@ def push(parts, healthy, timeout, trust=None):
         connection.request("GET", parts.path + "?" + query, headers={"Connection": "close"})
         response = connection.getresponse()
         body = response.read(MAX_RESPONSE_BYTES + 1)
-        if response.status != 200 or len(body) > MAX_RESPONSE_BYTES:
+        if response.status != 200:
+            raise RejectedHeartbeat(response.status)
+        if len(body) > MAX_RESPONSE_BYTES:
             raise ValueError("heartbeat receiver refused the update")
         if time.monotonic() > deadline or json.loads(body).get("ok") is not True:
             raise ValueError("heartbeat receiver did not acknowledge the update")
@@ -234,8 +242,14 @@ def run(args):
                 trust if trust is not None and trust.exists() else None,
             )
             result[name] = "sent"
+        except RejectedHeartbeat as exc:
+            result[name + "_error"] = exc.reason
+        except ssl.SSLError:
+            result[name + "_error"] = "tls"
+        except (TimeoutError, ConnectionError):
+            result[name + "_error"] = "connection"
         except Exception:
-            pass  # Neither credential URLs nor provider response text enter logs.
+            result[name + "_error"] = "configuration_or_acknowledgement"
     return result
 
 

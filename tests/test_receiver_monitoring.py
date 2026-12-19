@@ -41,11 +41,13 @@ def test_coordinated_readiness_checks_capacity_without_holding_up_draining(tmp_p
                 state[COUNT] = count
                 assert probe(server, "/healthz") == unavailable
                 assert probe(server, "/livez") == (200, {"status": "ok"})
+                assert probe(server, "/startupz")[0] == (200 if count == "2" else 503)
                 inbox.check()
                 assert state == {CONFIG: inbox.policy, COUNT: count}
             state[COUNT] = "1"
             assert probe(server, "/healthz") == (200, {"status": "ok"})
             state[CONFIG] = "stale"
+            assert probe(server, "/startupz") == unavailable
             assert probe(server, "/healthz") == unavailable
             assert probe(server, "/livez")[0] == 200
             assert probe(server, "/unknown")[0] == 404

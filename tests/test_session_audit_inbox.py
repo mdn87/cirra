@@ -3,6 +3,7 @@
 import io
 import json
 import runpy
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,6 +12,7 @@ from audit_fixtures import audit_policy, build_report
 
 from cirra import audits
 from cirra.domain import CirraError, canonical, digest, utc_now
+from cirra.store import Store
 
 SCRIPT = Path(__file__).parents[1] / "scripts/session-audit-inbox.py"
 
@@ -38,18 +40,10 @@ def world(tmp_path_factory, monkeypatch, policy_data):
     )
     route = SimpleNamespace(**identity["repository"], name="repo", policy=policy)
     config = SimpleNamespace(routes={"repo": route}, max_jobs=10000)
-    attempt = "c" * 32
+    store = Store(state)
+    row, _ = audits.begin(store, identity)
+    attempt = row["attempt_id"]
     key = audits.repository_key(identity["repository"])
-    row = dict(
-        attempt_id=attempt,
-        audit_id=digest(identity),
-        head=identity["head"],
-        tier="full",
-        scope="repository",
-        state="prepared",
-        repository_key=key,
-        identity_json=canonical(identity),
-    )
     job = dict(
         id="d" * 32,
         identity=identity,
@@ -74,7 +68,6 @@ def world(tmp_path_factory, monkeypatch, policy_data):
     record.write_text(canonical(job))
     checkout = state / "audit-attempts" / attempt / "checkout"
     checkout.mkdir(parents=True)
-    (state / "cirra.sqlite3").touch()
     packet = audits.make_packet(None, row, root / "stale")
     source = Path(audits.export_packet(packet, state))
     report = build_report("full", row["head"], repo_path=packet["repository"]["path"])
@@ -89,10 +82,9 @@ def world(tmp_path_factory, monkeypatch, policy_data):
     env = process.__globals__
     monkeypatch.setitem(env, "load_service", lambda _: config)
     monkeypatch.setitem(
-        env, "Store", lambda directory, readonly: directory if readonly else pytest.fail()
-    )
-    monkeypatch.setattr(
-        audits, "get", lambda store, a: row if store == state and a == attempt else pytest.fail()
+        env,
+        "Store",
+        lambda directory, readonly: Store(directory, readonly=True) if readonly else pytest.fail(),
     )
     monkeypatch.setattr(
         audits, "resolve", lambda path, rev: row["head"] if path == checkout else pytest.fail()
@@ -103,7 +95,7 @@ def world(tmp_path_factory, monkeypatch, policy_data):
         lambda path, *args: row["head"].encode() if path == checkout else pytest.fail(),
     )
 
-    def run(command, expected=None):
+    def run(command, expected=None, target=attempt):
         monkeypatch.setitem(
             env,
             "sys",
@@ -116,24 +108,113 @@ def world(tmp_path_factory, monkeypatch, policy_data):
                 inbox=inbox,
                 service_config=None,
                 digest=expected,
-                attempt=attempt,
+                attempt=target,
             )
         )
 
     return SimpleNamespace(**locals())
 
 
+@pytest.mark.parametrize("flags", [{"cancel_requested": True}, {"superseded_by": "e" * 32}])
+def test_inactive_waiters_do_not_block_the_inbox_or_accept_commands(world, flags):
+    w = world
+    inactive = dict(w.job, id="f" * 32, attempt_id="9" * 32, **flags)
+    path = w.queue / (inactive["id"] + ".json")
+    path.write_text(canonical(inactive))
+    assert [item["attempt_id"] for item in w.run("list")] == [w.attempt]
+    assert w.run("stage") == w.run("verify", digest(w.report))
+    for command in ("packet", "stage", "verify"):
+        with pytest.raises(CirraError, match="expected one waiting attempt"):
+            w.run(command, digest(w.report), target=inactive["attempt_id"])
+    w.record.write_text(canonical(dict(w.job, **flags)))
+    assert w.run("list") == []
+    assert json.loads(path.read_text()) == inactive
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {"superseded_by": ""},
+        {"superseded_by": "bad"},
+        {"attempt_id": None},
+        {"attempt_id": "7" * 32},
+        {"cancel_requested": 1},
+    ],
+)
+def test_malformed_or_unbound_waiter_is_refused(world, flags):
+    world.record.write_text(canonical(dict(world.job, **flags)))
+    with pytest.raises(CirraError):
+        world.run("list")
+
+
+def test_list_batches_only_metadata_and_preserves_legacy_queue_shape(world, monkeypatch):
+    w = world
+    w.job.pop("superseded_by")
+    w.record.write_text(canonical(w.job))
+    expected = {w.attempt}
+    for i in (97, 98):
+        scope = f"change:{i}"
+        identity = dict(w.identity, head=f"{i:040x}")
+        row, _ = audits.begin(w.store, identity, scope)
+        job = dict(
+            w.job,
+            id=f"{i:032x}",
+            attempt_id=row["attempt_id"],
+            identity=identity,
+            audit_id=row["audit_id"],
+            scope=scope,
+            work_key=digest([w.key, scope, "full"]),
+        )
+        expected.add(row["attempt_id"])
+        (w.queue / (job["id"] + ".json")).write_text(canonical(job))
+    monkeypatch.setitem(w.env, "ATTEMPT_BATCH", 2)
+    original = sqlite3.connect
+    calls = []
+
+    def traced(*args, **kwargs):
+        connection = original(*args, **kwargs)
+        statements = []
+        calls.append(statements)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    assert {item["attempt_id"] for item in w.run("list")} == expected
+    queries = [[s for s in statements if "FROM audits" in s] for statements in calls]
+    [batch] = [statements for statements in queries if statements]
+    assert len(batch) == 2
+    assert all(
+        "attempt_id IN" in sql and "report_json" not in sql and "*" not in sql for sql in batch
+    )
+
+
+def test_summary_counts_waits_and_recent_errors_without_exposing_identities(world):
+    w = world
+    result = w.run("summary")
+    assert result["active"] == {"awaiting_import": 1}
+    assert result["oldest_active"] == w.job["accepted_at"]
+    assert w.attempt not in json.dumps(result)
+    for state in ("deferred", "failed", "attention"):
+        w.record.write_text(canonical(dict(w.job, state=state)))
+        result = w.run("summary")
+        group = "active" if state == "deferred" else "recent_errors"
+        assert result[group] == {state: 1}
+
+
 def test_stage_verify_and_list_without_mutating_queue(world):
     w = world
     (item,) = w.run("list")
     assert item["job_id"] == w.job["id"] and item["state"] == "prepared"
+    assert item["staged_digests"] == []
     assert w.run("packet") == w.packet
     result = w.run("stage")
     path = Path(result["path"])
     assert path.parent == w.inbox / w.attempt / digest(w.report)
     assert w.run("verify", digest(w.report)) == result == w.run("stage")
+    assert w.run("list")[0]["staged_digests"] == [digest(w.report)]
     assert json.loads(w.record.read_text()) == w.job
-    w.row.update(state="complete", report_digest=digest(w.report))
+    with w.store.transaction() as db:
+        db.execute("UPDATE audits SET state='complete', report_digest=?", (digest(w.report),))
     assert w.run("list")[0]["state"] == "complete"
     assert w.run("verify", digest(w.report)) == result
     path.with_suffix(".md").write_text("altered")
@@ -162,7 +243,8 @@ def test_inbox_refuses_bad_binding_before_saving(world, fault):
     elif fault == "packet":
         w.source.write_text(canonical(dict(w.packet, instructions="changed")))
     elif fault == "scope":
-        w.row["scope"] = "other"
+        with w.store.transaction() as db:
+            db.execute("UPDATE audits SET scope='other'")
     elif fault == "oversize":
         w.payload["markdown"] = "x" * (w.env["MAX_MD"] + 1)
     elif fault == "changed":

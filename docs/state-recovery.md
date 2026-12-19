@@ -125,4 +125,9 @@ A replacement disk or a rollback to an older snapshot needs a cutover decision. 
 
 ## Encryption of live storage
 
+On December 19, 2026 the operator deferred encrypting the active Linux volume
+and swap. Live data remains readable from the underlying storage. The encrypted
+backup and FileVault standby do not cover this risk. Keep this finding open
+until a separate migration and recovery test are approved and verified.
+
 Off-host restic encryption covers the snapshots. The service database, receipts, SQLite journals and the nightly host archive also require protection on the active host. Verify the device backing each path and the swap configuration. A new encrypted volume can be staged beside the current filesystem, with protected key escrow and reboot-unlock testing. Verify a final consistent copy and preserve a lossless rollback path for post-cutover writes. Reformatting the existing disk, disposing of plaintext history, changing boot or swap, and choosing how an unattended host unlocks its storage require an explicit operator decision.
