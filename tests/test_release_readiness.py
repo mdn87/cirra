@@ -1,4 +1,25 @@
+import json
+
+import pytest
+
 from cirra import release_readiness as ready
+
+
+@pytest.mark.parametrize("code", [ready.BINDINGS_OK, "blocked/routing", "check-error/transport"])
+def test_only_unchanged_success_is_quiet(tmp_path, monkeypatch, capsys, code):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ready, "schedule_workspace", lambda thread: tmp_path.resolve())
+    monkeypatch.setattr(ready, "remote_probe", lambda: code)
+    for run in ("first", "second"):
+        monkeypatch.setenv("CODEX_THREAD_ID", run)
+        assert ready.main([]) == 0
+        output = capsys.readouterr().out.strip()
+        if run == "second" and code == ready.BINDINGS_OK:
+            assert output == ready.QUIET
+        else:
+            status = json.loads(output)
+            assert status["current"] == code
+            assert status["changed"] is (run == "first")
 
 
 def test_readiness_changes_only_on_evidence(tmp_path):

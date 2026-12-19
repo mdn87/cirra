@@ -222,7 +222,7 @@ def main(argv=None):
     state = evaluate(
         workspace / ".cirra/release-readiness.json", remote_probe, args.work, thread=thread
     )
-    if not state["changed"]:
+    if not state["changed"] and state["current"] == BINDINGS_OK:
         print(QUIET)
     else:
         print(
