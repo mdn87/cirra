@@ -497,8 +497,19 @@ by default. On lugos-host, event-ingest listens on the same host's private
 health notification units for that route. Cirra checks that both ends of the
 TCP connection have that local address before sending the event credential.
 Use verified HTTPS for recipients on another host, including on the same LAN.
-The alert uses fallback text if the journal takes more than three seconds.
+The standalone alert uses fallback text if the journal takes more than three seconds.
 A rejected resolution keeps the incident marker for the next healthy run.
+
+The managed Linux notification overlay gives worker health, standby refresh, and private
+backup separate incident keys. Each producer resolves its own incident after success.
+Backup recovery also requires a matching payload completion. A skipped payload leaves
+the incident open. The delivery service retries queued transitions in order through Glas.
+
+From the release checkout on the managed host, `python3 scripts/install-incident-wiring.py
+--stage <directory>` renders the overlay for inspection. `--apply <new-rollback-directory>`
+saves the installed files, verifies the units, and reloads systemd's unit definitions.
+`--restore <rollback-directory>` restores that wiring. The standalone health units keep
+their existing marker and transport.
 
 The receiver closes any connection that has not finished its request within
 10 seconds, so slow clients cannot hold its 16 handler slots. It writes one

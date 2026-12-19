@@ -317,9 +317,17 @@ def test_unexpected_receiver_failure_has_safe_request_correlation(
 
 def serve(route, tmp_path, **attributes):
     server = WebhookServer(("127.0.0.1", 0), settings(route), tmp_path, lambda _: SECRET)
+    # Handler.finish writes the request log after the client gets its response.
+    # Let server_close join the handlers before the test reads captured stderr.
+    server.daemon_threads = False
     for name, value in attributes.items():
         setattr(server, name, value)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+
+    def run():
+        with server:
+            server.serve_forever()
+
+    thread = threading.Thread(target=run, daemon=True)
     thread.start()
     return server, thread
 

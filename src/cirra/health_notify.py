@@ -73,16 +73,20 @@ def receiver(host, port):
     return connection(host, port, timeout=8)
 
 
+def event_connection():
+    return receiver(
+        os.environ.get("LUGOS_EVENT_HOST", "127.0.0.1"),
+        int(os.environ.get("LUGOS_EVENT_PORT", "8787")),
+    )
+
+
 def notify(mode, marker):
     if mode == "resolve" and not marker.exists():
         return
     token = os.environ.get("LUGOS_EVENT_AUTH_TOKEN")
     if not token:
         raise ValueError("missing LUGOS_EVENT_AUTH_TOKEN")
-    conn = receiver(
-        os.environ.get("LUGOS_EVENT_HOST", "127.0.0.1"),
-        int(os.environ.get("LUGOS_EVENT_PORT", "8787")),
-    )
+    conn = event_connection()
     event = {
         "schema": "lugos-operator-attention/v1",
         "source": "cirra-health",
@@ -103,6 +107,17 @@ def notify(mode, marker):
         )
     else:
         event.update(type="operator_attention.resolved", reason="run_succeeded")
+    status = post_event(event, token, conn)
+    if mode == "resolve":
+        marker.unlink(missing_ok=True)
+    print(f"{mode} posted: HTTP {status}")
+
+
+def post_event(event, token, conn=None):
+    if not token:
+        raise ValueError("missing LUGOS_EVENT_AUTH_TOKEN")
+    if conn is None:
+        conn = event_connection()
     try:
         conn.request(
             "POST",
@@ -115,9 +130,7 @@ def notify(mode, marker):
         conn.close()
     if not 200 <= status < 300:
         raise ValueError(f"event receiver returned HTTP {status}")
-    if mode == "resolve":
-        marker.unlink(missing_ok=True)
-    print(f"{mode} posted: HTTP {status}")
+    return status
 
 
 def main(argv=None):

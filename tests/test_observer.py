@@ -1,13 +1,16 @@
 import copy
+import hashlib
 import json
+import os
 import subprocess
 import tarfile
+from pathlib import Path
 
 import pytest
 import yaml
 
 from cirra import provenance
-from cirra.domain import CirraError
+from cirra.domain import CirraError, canonical
 from cirra.github import check_from
 from cirra.observer import (
     NAME,
@@ -211,12 +214,29 @@ def test_interrupted_execution_does_not_fabricate_attestation(
     assert receipt.exists() and publisher.items[0]["conclusion"] == "failure"
 
 
-def test_docker_launch_isolated_and_pinned(observer_policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "platform,context,staged",
+    [
+        ("darwin", "cirra-ha-observer", True),
+        ("darwin", "default", False),
+        ("linux", "cirra-ha-observer", False),
+    ],
+)
+def test_docker_launch_isolated_and_pinned(
+    observer_policy, tmp_path, monkeypatch, platform, context, staged
+):
+    monkeypatch.setattr("cirra.observer.sys.platform", platform)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    observer_policy["docker_context"] = context
+    work = tmp_path / ".local/share/cirra-standby/observer-work"
+    if staged:
+        work.mkdir(parents=True)
     archive = tmp_path / "source.tar"
     archive.write_bytes(b"archive")
     calls = []
 
     def run(argv, directory, **kwargs):
+        assert directory == tmp_path
         assert argv[1:3] == ["--context", observer_policy["docker_context"]]
         argv = [argv[0], *argv[3:]]
         calls.append(argv)
@@ -227,6 +247,23 @@ def test_docker_launch_isolated_and_pinned(observer_policy, tmp_path, monkeypatc
         if argv[1:3] == ["image", "inspect"]:
             return json.dumps([{"Id": IMAGE, "Os": "linux"}]).encode()
         if argv[1] == "create":
+            if staged:
+                (private,) = work.iterdir()
+                if os.name != "nt":
+                    assert private.stat().st_mode & 0o777 == 0o700
+                inputs = private / "input"
+            else:
+                inputs = tmp_path / "input"
+            assert argv[argv.index("--mount") + 1] == f"type=bind,src={inputs},dst=/input,readonly"
+            assert {p.name for p in inputs.iterdir()} == {
+                "source.tar",
+                "runner.py",
+                "commands.json",
+            }
+            assert (inputs / "source.tar").read_bytes() == archive.read_bytes()
+            runner = (inputs / "runner.py").read_bytes()
+            assert hashlib.sha256(runner).hexdigest() == observer_policy["launcher_sha256"]
+            assert (inputs / "commands.json").read_text() == canonical(observer_policy["commands"])
             return b"a" * 64
         if argv[1] == "wait":
             return b"0"
@@ -254,6 +291,50 @@ def test_docker_launch_isolated_and_pinned(observer_policy, tmp_path, monkeypatc
     assert len([arg for arg in create if arg == "--mount"]) == 1
     assert not any("docker.sock" in arg or ".env" in arg for arg in create)
     assert result["exit_code"] == 0 and calls[-1][1:3] == ["rm", "--force"]
+    assert Path(result["log_path"]) == tmp_path / "container.log"
+    assert Path(result["log_path"]).is_file()
+    if staged:
+        assert not list(work.iterdir()) and not (tmp_path / "input").exists()
+
+
+@pytest.mark.parametrize("failure", ["mount", "launcher", "create"])
+def test_mac_observer_cleans_only_its_own_inputs_on_error(
+    observer_policy, tmp_path, monkeypatch, failure
+):
+    monkeypatch.setattr("cirra.observer.sys.platform", "darwin")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    observer_policy["docker_context"] = "cirra-ha-observer"
+    work = tmp_path / ".local/share/cirra-standby/observer-work"
+    sibling = work / "other-run"
+    if failure != "mount":
+        sibling.mkdir(parents=True)
+    if failure == "launcher":
+        observer_policy["launcher_sha256"] = "0" * 64
+    archive = tmp_path / "source.tar"
+    archive.write_bytes(b"archive")
+    calls = []
+
+    def run(args):
+        calls.append(args[0])
+        if args[0] == "info":
+            return json.dumps(ENGINE).encode()
+        if args[0] == "image":
+            return json.dumps([{"Id": IMAGE, "Os": "linux"}]).encode()
+        if args[0] == "create":
+            raise CirraError("create failed")
+        assert args == ["rm", "--force", "cirra-observer-test"]
+
+    monkeypatch.setattr(DockerExecutor, "command", lambda *args: run)
+    expected = {"mount": "observer-work", "launcher": "launcher changed", "create": "create failed"}
+    with pytest.raises(CirraError, match=expected[failure]):
+        DockerExecutor().run(observer_policy, archive, tmp_path, "cirra-observer-test")
+    assert calls == ["info", "image"] + (["create", "rm"] if failure == "create" else [])
+    assert not (tmp_path / "input").exists()
+    assert archive.read_bytes() == b"archive"
+    if failure == "mount":
+        assert not work.exists()
+    else:
+        assert list(work.iterdir()) == [sibling]
 
 
 @pytest.mark.parametrize(
