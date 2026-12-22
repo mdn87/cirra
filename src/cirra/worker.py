@@ -8,7 +8,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from cirra import gitlab, provenance
+from cirra import provenance
 from cirra.audit_worker import (
     AuditCheckPublisher,
     AuditPublication,
@@ -25,6 +25,7 @@ from cirra.domain import (
     ProviderRateLimited,
     ReadUnavailable,
     digest,
+    require_github,
     utc_now,
 )
 from cirra.fixture import FixtureProvider
@@ -34,10 +35,8 @@ from cirra.locking import change_lock
 from cirra.observer import NAME, ObserverCheck, load_observer, observe
 from cirra.publish import (
     GitHubPublisher,
-    GitLabPublisher,
     github_app_token,
     publish,
-    verify_gitlab_permission_receipt,
     write_receipt,
 )
 from cirra.queue_format import activate
@@ -68,29 +67,18 @@ def using_reader(*, preflight=False):
 
 
 def is_open(route, change, reader):
-    if route.provider == "github":
-        client = GitHubClient(route.repository, token=reader)
-        repo, _ = client.get()
-        if native_id(record(repo).get("id")) != route.repository_id:
-            raise ProviderIdentityMismatch("worker repository identity changed")
-        item, _ = client.get(f"pulls/{change}")
-        if (
-            record(item).get("number") != change
-            or native_id(record(record(item.get("base")).get("repo")).get("id"))
-            != route.repository_id
-        ):
-            raise ProviderIdentityMismatch("worker received a different pull request identity")
-        return item.get("state") == "open" and item.get("draft") is False
-    client = gitlab.GitLabClient(route.repository, token=reader)
-    project, _ = client.get()
-    if native_id(record(project).get("id")) != route.repository_id:
-        raise ProviderIdentityMismatch("worker project identity changed")
-    item, _ = client.get(f"merge_requests/{change}")
-    if record(item).get("iid") != change or str(item.get("project_id")) != route.repository_id:
-        raise ProviderIdentityMismatch("worker received a different merge request identity")
-    return (
-        item.get("state") == "opened" and item.get("draft", item.get("work_in_progress")) is False
-    )
+    require_github(route.provider)
+    client = GitHubClient(route.repository, token=reader)
+    repo, _ = client.get()
+    if native_id(record(repo).get("id")) != route.repository_id:
+        raise ProviderIdentityMismatch("worker repository identity changed")
+    item, _ = client.get(f"pulls/{change}")
+    if (
+        record(item).get("number") != change
+        or native_id(record(record(item.get("base")).get("repo")).get("id")) != route.repository_id
+    ):
+        raise ProviderIdentityMismatch("worker received a different pull request identity")
+    return item.get("state") == "open" and item.get("draft") is False
 
 
 class Processor:
@@ -253,6 +241,7 @@ class Processor:
             raise refusal from exc
 
     def process(self, route, hint):
+        require_github(route.provider)
         reader = self.reader_credential(route)
         change = hint.get("change")
         branch = hint.get("branch")
@@ -280,10 +269,8 @@ class Processor:
         if route.observer:
             policy = load_observer(route.observer)
             expected = {
-                "kind": "check_run" if route.provider == "github" else "observer_run",
-                "source_id": str(route.publisher["app_id"])
-                if route.provider == "github"
-                else "cirra/docker",
+                "kind": "check_run",
+                "source_id": str(route.publisher["app_id"]),
                 "name": NAME,
                 "definition_digest": policy["definition_digest"],
             }
@@ -304,7 +291,7 @@ class Processor:
                     "conclusion": statement["checks"][0]["check"]["raw_state"],
                     "receipt_path": str(path),
                     "observed_at": utc_now(),
-                    "publication": "pending" if route.provider == "github" else "local",
+                    "publication": "pending",
                     "branch": branch,
                 }
                 write_receipt(
@@ -318,21 +305,18 @@ class Processor:
                 witness_key,
                 ObserverCheck(
                     route.repository, route.publisher["app_id"], lambda: self.app_token(route)
-                )
-                if route.provider == "github"
-                else None,
+                ),
                 token=reader,
                 on_execution=record_execution,
             )
-            if ci_result and route.provider == "github":
+            if ci_result:
                 ci_result["publication"] = "published"
                 write_receipt(
                     self.directory / "ci" / f"{route.name}-{digest(change)}.json", ci_result
                 )
             if branch or not getattr(route, "review_enabled", True):
                 return {"state": "done", "ci": ci_result, "review": "disabled"}
-            # Re-read native CI and the snapshot. GitHub receipts attest a native
-            # check; GitLab receipts add explicitly separate observer evidence.
+            # Re-read the native check and its snapshot before attesting it.
             with using_reader():
                 refreshed = self.capture(
                     route.provider,
@@ -417,23 +401,9 @@ class Processor:
                     "review did not succeed; inspect the report before an explicit rereview"
                 )
             return result
-        if route.provider == "github":
-            publisher = GitHubPublisher(
-                route.repository, route.publisher["app_id"], self.app_token(route)
-            )
-        else:
-            token = self.credential(route.publisher["token_env"])
-            if not token or token == reader:
-                raise CirraError("GitLab worker requires a separate publisher token")
-            verify_gitlab_permission_receipt(
-                route.publisher["permission_receipt"],
-                token,
-                route.repository_id,
-                route.publisher["principal_id"],
-            )
-            publisher = GitLabPublisher(
-                gitlab.GitLabClient(route.repository, token=token), route.publisher["principal_id"]
-            )
+        publisher = GitHubPublisher(
+            route.repository, route.publisher["app_id"], self.app_token(route)
+        )
 
         receipt = publish(store, route.policy, report["run_id"], refresh, publisher)
         return {

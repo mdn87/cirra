@@ -12,7 +12,7 @@ from cirra import events, provenance, release
 from cirra.coordinator import review
 from cirra.dispatch import ClaudeReviewer, bounded_process, tool_environment
 from cirra.domain import CirraError, canonical, digest
-from cirra.publish import publish, summary_text, verify_gitlab_permission_receipt
+from cirra.publish import publish, summary_text
 from cirra.store import Store
 from cirra.transport import RemoteUncertain
 
@@ -303,23 +303,3 @@ def test_release_refuses_incomplete_or_findings_and_lost_ack_requires_reconcile(
     assert one["state"] == two["state"] == "uncertain" and http.writes == 1
     with pytest.raises(CirraError, match="verified CI"):
         release.plan({**report, "status": "incomplete"}, 12, "release-test")
-
-
-def test_publisher_scope_receipt_cannot_be_reused_for_another_token(tmp_path):
-    token = "publisher-test-token"
-    receipt = {
-        "version": 1,
-        "instance": "https://gitlab.com",
-        "repository_id": "42",
-        "principal_id": "7",
-        "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
-        "checked_at": "2026-10-15T00:00:00Z",
-        "evidence": "Operator inspected selected project and permissions in token settings",
-        "note_read_create_update": True,
-        "no_merge_or_repository_write": True,
-    }
-    path = tmp_path / "permissions.json"
-    path.write_text(json.dumps(receipt))
-    assert verify_gitlab_permission_receipt(path, token, "42", "7") == receipt
-    with pytest.raises(CirraError, match="scope evidence"):
-        verify_gitlab_permission_receipt(path, "another-token", "42", "7")

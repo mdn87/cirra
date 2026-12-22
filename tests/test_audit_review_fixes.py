@@ -1019,15 +1019,11 @@ class FakeProvider:
         return {"commit": {"sha": head(7), "id": head(7)}}, {}
 
 
-@pytest.mark.parametrize(
-    ("provider", "client"),
-    [("github", "cirra.github.GitHubClient"), ("gitlab", "cirra.gitlab.GitLabClient")],
-)
-def test_default_branch_head_verifies_the_repository_identity(monkeypatch, provider, client):
+def test_default_branch_head_verifies_the_repository_identity(monkeypatch):
     from types import SimpleNamespace
 
-    monkeypatch.setattr(client, FakeProvider)
-    route = SimpleNamespace(provider=provider, repository="acme/app", repository_id="5")
+    monkeypatch.setattr("cirra.github.GitHubClient", FakeProvider)
+    route = SimpleNamespace(provider="github", repository="acme/app", repository_id="5")
     assert audit_worker.default_branch_head(route, None) == ("main", head(7))
     monkeypatch.setattr(FakeProvider, "native", 6)  # the path now names another repository
     with pytest.raises(CirraError, match="identity changed"):

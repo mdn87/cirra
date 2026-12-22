@@ -16,12 +16,10 @@ examples and dated operational history below do not replace that procedure.
 Production receivers use port `18796` and the managed `cirra-ha/current` state
 selector on Linux; the original single-host worker must remain fenced.
 
-The worker also supports GitLab merge-request reviews, isolated tests, and
-maintained advisory notes. GitHub observations attest the supervisor's native
-check. GitLab observations use a signed `observer_run` record retained by Cirra;
-the maintained MR note reports its result without creating a GitLab pipeline.
-Existing GitHub Actions and GitLab pipeline observations retain their original
-provenance; this observer does not certify those other runners.
+The worker serves GitHub pull requests and selected branches. Its isolated
+observer attests the supervisor's own native check. GitLab is deprecated.
+Historical GitLab execution witnesses and advisory receipts remain readable.
+[Retiring an enrolled GitLab route](ha-deployment.md#retiring-a-gitlab-route)
 
 ## Configure a trusted installation
 
@@ -48,8 +46,7 @@ Relative paths resolve against the service configuration file.
    when dependencies need to change.
 3. Run `cirra observer-definition --config <observer.yaml>`. Put its
    `definition_digest` in the review policy's expected `cirra/isolated-tests`
-   check, together with the exact publisher App ID for GitHub or the
-   `observer_run` kind and `cirra/docker` source for GitLab. The digest binds the image,
+   check, together with the exact GitHub publisher App ID. The digest binds the image,
    commands, limits, launcher, and supervisor implementation. Recompute it after
    an observer upgrade or a move to another installation.
 4. Configure `examples/service.yaml` with that review policy and observer file.
@@ -229,7 +226,7 @@ worker:
   max_jobs_per_day: 30
 ```
 
-Every 15 minutes the worker lists open non-draft PRs/MRs and reads their current
+Every 15 minutes the worker lists open non-draft pull requests and reads their current
 target branches. Each head/target/policy combination queues once through this
 path. Webhook and polling jobs can both exist, but completed tests and model
 responses are reused. Failures in one provider's scan do not prevent another
@@ -237,7 +234,7 @@ route or queued work from being processed. Polling errors appear in `cirra jobs`
 Set `branches: [main]` on a route to also queue each new main-branch commit.
 Branch CI reads and verifies the current branch tip, uses the same isolated
 tests and native check, and skips AI review. Branch runs are discovered by
-polling or requested manually; the existing webhook remains PR/MR-only.
+polling or requested manually; the existing webhook remains pull-request-only.
 Provider reads and Git downloads must still be available; this is an Actions
 backup, not an offline replacement for GitHub hosting.
 
@@ -340,13 +337,11 @@ Use the resulting public URL plus `/hooks/cirra-github` for the example route.
 Configure a GitHub repository webhook with content type `application/json`,
 SSL verification enabled, the same webhook secret, and **Pull requests** events.
 A repository webhook works alongside the Checks-publishing GitHub App; the App
-does not need to receive the delivery itself. GitLab routes use
-`/hooks/<route-name>`, Merge request events, and their configured secret token.
+does not need to receive the delivery itself.
 
 Only changes from authors with write access are queued. On GitHub that means a
 pull request whose `author_association` is `OWNER`, `MEMBER`, or
-`COLLABORATOR`; on GitLab, a merge request whose source branch is in the target
-project. Anything else, including fork pull requests from outside accounts and
+`COLLABORATOR`. Anything else, including fork pull requests from outside accounts and
 bots without write access, is acknowledged and ignored with the reason
 `untrusted author`, so it spends no execution, review, or daily admission.
 Title, description, and label edits that change neither the head nor the base
@@ -356,16 +351,15 @@ are ignored as `metadata-only edit`. Run such a change by hand with
 The receiver acknowledges after an atomic queue write. Enrolled origins first
 confirm shared admission with a voting majority. The receiver limits request
 bytes, connections and time. It rejects duplicate or ambiguous framing headers
-and accepts configured repository identities and supported PR/MR actions.
+and accepts configured repository identities and supported pull request actions.
 GitHub ping deliveries are acknowledged. `GET /healthz` checks the receiver
 and, on an enrolled origin, its ability to reach the admission quorum.
 
 ## What the observer verifies
 
-The trusted supervisor fetches the PR/MR head ref from the configured target
-repository, verifies its full commit ID, and reads its Git objects directly.
-GitHub uses `refs/pull/<number>/head`; GitLab uses
-`refs/merge-requests/<number>/head`. Credentials are restricted to that target
+The trusted supervisor fetches `refs/pull/<number>/head` from the configured
+GitHub repository, verifies its full commit ID and reads its Git objects
+directly. Credentials are restricted to that target
 repository's HTTPS URL; redirects and fork-supplied clone URLs are not used.
 It never checks out or executes PR code on the host. Hooks, filters, replacement
 objects, submodules, and attribute-based export rewriting are not used.
@@ -385,11 +379,10 @@ boundary. No fleet scheduler or repository workflow interpreter is introduced.
 Only the supervisor signs the statement. It observes the actual Docker result
 and binds the verified source commit, parents, and execution definition to its
 own `cirra/isolated-tests` result, including identity, start time, and
-conclusion. GitHub's version 1 receipt attests the current native check. GitLab's
-version 2 receipt carries its own standalone check and binds the entire captured
-MR snapshot, including repository, MR number, head, target and diff base. Only a
-valid signature from the selected witness key can introduce this separate CI
-evidence; it never authenticates a GitLab pipeline job. A failing test produces
+conclusion. GitHub's version 1 receipt attests the current native check. Cirra
+also saves signed execution evidence locally before native publication. Archived
+GitLab version 2 witnesses still bind the repository, merge request, head,
+target and diff base to the recorded execution. A failing test produces
 a verified failure. Uncertain execution or
 publication cannot produce a successful witness. PR code can change its own
 tests; a verified checkout is not an assessment of test quality.
@@ -397,46 +390,6 @@ tests; a verified checkout is not an assessment of test quality.
 The worker re-reads the provider after observation and before publication. A
 moving head/target causes a refresh and retry. Closed/draft changes are skipped.
 The `cirra/review` result remains advisory even when all evidence is complete.
-
-## GitLab setup
-
-`examples/gitlab-service.yaml` and `examples/gitlab-worker-policy.yaml` show the
-corresponding route. It can be added to the same service configuration as GitHub;
-both routes share the durable worker. Select sandbox-appropriate test commands
-in a separate observer policy and pin its computed definition digest.
-
-For the private sandbox reader, select only the sandbox project. Grant **Read**
-on **Project**, **Branch**, **Merge Request**, and **Pipeline** for collection,
-and **Code → Download** for Git-over-HTTPS. Reading the raw CI job log also
-requires **Job → Read**. GitLab checks that permission separately from the
-permission to list jobs in a pipeline. [GitLab REST permissions](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_rest/#job)
-
-The publisher uses its own project-scoped `GITLAB_PUBLISHER_TOKEN` with Work
-Item Create/Read/Update and an explicit operator permission receipt. Neither
-the observer nor the publisher needs
-repository-write or merge permission. The webhook uses Merge request events,
-TLS verification and `CIRRA_GITLAB_WEBHOOK_SECRET` at `/hooks/cirra-gitlab`.
-
-To change reader permissions, generate a fine-grained token with the required
-selections. In a Glas deployment, edit the **Value** of the existing Bitwarden
-secret identified by the worker's `GITLAB_TOKEN` reference. Check the secret ID
-when names match. The machine account can have different access to each entry.
-[Bitwarden secret access](https://bitwarden.com/help/secrets/#assign-secrets-to-people-or-machine-accounts)
-
-Verify that the worker's machine account can load the reader, read the project
-and fetch the branch. If job logs are required, also read a nonempty trace.
-Restart the worker and check its next reconciliation and health result. A
-delivery that exhausted its retries needs explicit operator recovery with its
-prior record retained. Verify the replacement before revoking the previous
-token. GitLab's Rotate operation retains the current permissions. [GitLab token rotation](https://docs.gitlab.com/user/profile/personal_access_tokens/#rotate-a-personal-access-token)
-
-Native pipeline-dependent merge rules stay authoritative. Requiring the local
-observer in Cirra policy does not replace those rules or attest existing native
-jobs. Source fetching, Docker isolation, retry limits and review recovery are
-the same as the GitHub route.
-
-GitLab documents the [MR head ref](https://docs.gitlab.com/user/project/merge_requests/merge_request_troubleshooting/)
-and the [Code Download permission for Git operations](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_other/).
 
 ## Recovery and operating limits
 
@@ -456,12 +409,12 @@ force meanwhile.
 
 Saved model responses are reused. An uncertain model call needs an explicit
 operator rereview, and an uncertain native write is reconciled without blindly
-creating another check or note. Jobs requiring inspection say `attention` with
+creating another check. Jobs requiring inspection say `attention` with
 a reason. Policy changes also stop old queued jobs for inspection.
 
 Defaults permit three attempts per job and 30 admitted job attempts per UTC day.
 Retry delays increase exponentially from `retry_seconds` to `max_retry_seconds`
-(one hour by default). When GitHub or GitLab supplies a later reset time, the
+(one hour by default). When GitHub supplies a later reset time, the
 worker waits until that time. A confirmed reader refusal before execution
 returns the daily admission and leaves charged attempts unchanged. The
 worker counts consecutive quota and transient read failures separately.
@@ -588,6 +541,9 @@ open, non-draft PR queues its current revision for isolated tests and review.
 
 ### GitLab observer rollout
 
+This is the historical acceptance record for the deprecated provider. Use the
+[HA deployment guide](ha-deployment.md#retiring-a-gitlab-route) for current operations.
+
 [PR #9](https://github.com/mdn87/cirra/pull/9) adds GitLab independent execution.
 The deployed runtime is now `bc7939200ea846a78853f1bcdafa0b04db24c67e`; the
 remaining PR commit adds a regression test and does not change runtime source.
@@ -596,7 +552,7 @@ additional target-refresh regression passed locally and in all four native CI
 jobs. It proves a target-only change reuses the head execution and signs a new
 receipt for the refreshed snapshot.
 
-Both `cirra-github` and `cirra-gitlab` routes are configured. The GitLab route
+Both `cirra-github` and `cirra-gitlab` routes were configured for this exercise. The GitLab route
 uses its own README-heading check and a separate execution-definition digest.
 Webhook `91625689` subscribes only to Merge request events, with TLS verification
 and an independent secret, at

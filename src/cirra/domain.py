@@ -12,6 +12,20 @@ class CirraError(Exception):
     """An actionable input or state error safe to display to the operator."""
 
 
+def require_live_provider(provider):
+    if provider == "gitlab":
+        raise CirraError(
+            "GitLab is deprecated. Saved reports and receipts remain available offline."
+        )
+
+
+def require_github(provider):
+    """Validate a native service route before reading credentials or contacting a provider."""
+    require_live_provider(provider)
+    if provider != "github":
+        raise CirraError("this operation requires a GitHub route")
+
+
 class DeliveryConflict(CirraError):
     """An incoming webhook reuses a delivery identity with a different payload."""
 

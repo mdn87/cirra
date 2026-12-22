@@ -7,9 +7,8 @@ import random
 import re
 import time
 
-from cirra.domain import CirraError, DeliveryConflict, canonical, digest, number
+from cirra.domain import CirraError, DeliveryConflict, canonical, digest, number, require_github
 from cirra.github import GitHubClient, native_id, record
-from cirra.gitlab import GitLabClient
 from cirra.job_queue import TERMINAL_REVIEW, QueueCapacity
 from cirra.locking import change_lock
 from cirra.publish import write_receipt
@@ -211,30 +210,24 @@ class SharedInbox:
 
     def index_page(self, route):
         """Recover locators after a stale restore, even for closed changes."""
-        github = route.provider == "github"
-        client = (GitHubClient if github else GitLabClient)(
+        require_github(route.provider)
+        client = GitHubClient(
             route.repository, token=self.credential(route.reader_env) if route.reader_env else None
         )
         repository, _ = client.get()
         if native_id(record(repository).get("id")) != route.repository_id:
             raise CirraError("shared intake recovery repository changed identity")
         page = self.provider_page.get(route.name, 1)
-        items, more = client.get(
-            "pulls" if github else "merge_requests", {"state": "all", "per_page": 100, "page": page}
-        )
+        items, more = client.get("pulls", {"state": "all", "per_page": 100, "page": page})
         if not isinstance(items, list) or len(items) > 100:
             raise CirraError("shared intake recovery returned an invalid provider page")
         for item in items:
             data = record(item)
-            repo_id = (
-                record(record(data.get("base")).get("repo")).get("id")
-                if github
-                else data.get("project_id")
-            )
+            repo_id = record(record(data.get("base")).get("repo")).get("id")
             if native_id(repo_id) != route.repository_id:
                 raise CirraError("shared intake recovery change belongs to another repository")
             change = number(
-                data.get("number" if github else "iid"),
+                data.get("number"),
                 "change number",
                 1,
                 2**31 - 1,

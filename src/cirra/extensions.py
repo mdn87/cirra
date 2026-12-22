@@ -5,7 +5,7 @@ from pathlib import Path
 
 from cirra import events, release
 from cirra.config import load_config
-from cirra.domain import CirraError
+from cirra.domain import CirraError, require_github
 from cirra.evaluation import evaluate
 from cirra.fixture import FixtureProvider
 from cirra.github import API_VERSION, export_capture
@@ -23,7 +23,7 @@ def register(commands):
     event = commands.add_parser(
         "ingest-event", help="authenticate a webhook and capture current state"
     )
-    event.add_argument("--provider", choices=("github", "gitlab", "forgejo"), required=True)
+    event.add_argument("--provider", choices=("github", "forgejo"), required=True)
     event.add_argument("--instance", help="explicit Forgejo HTTPS origin")
     event.add_argument("--headers", type=Path, required=True)
     event.add_argument("--body", type=Path, required=True)
@@ -74,9 +74,7 @@ def run(args, token_from, capture_change):
         headers = read_json(args.headers, 16384)
         with args.body.open("rb") as stream:
             raw = stream.read(1024 * 1024 + 1)
-        instance = {"github": "https://github.com", "gitlab": "https://gitlab.com"}.get(
-            args.provider, args.instance
-        )
+        instance = "https://github.com" if args.provider == "github" else args.instance
         hint = events.event_hint(
             args.provider, instance, raw, headers, token_from(args.secret_env), config
         )
@@ -98,6 +96,7 @@ def run(args, token_from, capture_change):
     if args.command == "plan-release":
         store = Store(args.state_dir)
         report = store.latest_report(args.run)
+        require_github(report["snapshot"]["provider"])
         if args.waive_audit and not args.config:
             raise CirraError("an audit waiver needs the --config whose gate it waives")
         gate = (
@@ -122,6 +121,9 @@ def run(args, token_from, capture_change):
         return 0
     if args.command == "dispatch-release":
         request, config = read_json(args.request), load_config(args.config)
+        if not isinstance(request, dict) or not isinstance(request.get("snapshot"), dict):
+            raise CirraError("release request needs a captured snapshot")
+        require_github(request["snapshot"].get("provider"))
         token = github_app_token(
             args.app_id,
             args.installation_id,

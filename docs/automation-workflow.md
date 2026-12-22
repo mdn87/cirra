@@ -1,7 +1,7 @@
 # Automated review and provider coordination
 
 Cirra captures provider evidence, runs a bounded reviewer, and publishes an
-advisory result. GitHub, GitLab and Forgejo retain repositories, permissions,
+advisory result. GitHub and Forgejo retain repositories, permissions,
 native workflows, runners and merge decisions.
 
 For an always-running receiver/worker and independently observed Docker tests,
@@ -107,10 +107,9 @@ with a neutral conclusion. Keep it out of required merge checks.
 
 Publication refreshes CI without another model call and refuses changed
 snapshots, changed policy, or a superseded local attempt. GitHub same-head rereviews
-and base changes use one owned slot; a new head gets a new check slot. GitLab
-keeps one maintained note per MR across head changes. The check is
-matched by SHA, App, name and external slot marker. GitLab notes use the author
-and slot marker. Report text neutralizes mentions, links and GitLab quick actions.
+and base changes use one owned slot. A new head gets a new check slot. Cirra
+matches the check by SHA, App, name and external slot marker. Report rendering
+neutralizes mentions, links and quick actions, including in old reports.
 
 Intent and acknowledgement receipts live under `.cirra/publication/`, with
 immutable history. A process-lifetime OS lock serializes each change while short SQLite
@@ -140,53 +139,13 @@ more write after inspection. Multiple matches require a verified canonical ID. T
 previously acknowledged object that disappears becomes uncertain; after
 inspection, the explicit retry can create a replacement with duplicate risk recorded.
 
-## GitLab portability
+## Deprecated GitLab support
 
-```text
-GLAS_MANIFEST=config/glas.gitlab-reader.local.json python scripts/with-glas.py collect --provider gitlab --repo mdn87/cirra-sandbox --change <iid> --config examples/gitlab-policy.yaml --token-env GITLAB_READER_TOKEN
-```
-
-GitLab collection pins MR diff-version head/base/start commits and the current
-target, then rechecks them. It retains pipeline IDs, job IDs, retries, raw job
-states and missing evidence. An older diff-version target or limited diff makes
-coverage incomplete. Pipeline jobs use `kind: pipeline_job` and the stable
-project ID as source identity. Job association is not checkout proof.
-
-Use a separate publisher token limited to reading/creating/updating MR notes,
-with no merge, repository-write or protection-management permissions. Some
-fine-grained tokens cannot inspect themselves or `/user`; Cirra therefore
-requires a token-bound **operator-verified** setup receipt. Inspect the token's
-actual selected project and permissions in GitLab before recording:
-
-```json
-{
-  "version": 1,
-  "instance": "https://gitlab.com",
-  "repository_id": "87658566",
-  "principal_id": "<native author user ID>",
-  "token_sha256": "<SHA-256 of the exact publisher token>",
-  "checked_at": "2026-10-15T00:00:00Z",
-  "evidence": "<where the operator verified token permissions>",
-  "note_read_create_update": true,
-  "no_merge_or_repository_write": true
-}
-```
-
-```text
-GLAS_MANIFEST=config/glas.gitlab-publisher.local.json python scripts/with-glas.py publish --run <run-id> --config examples/gitlab-policy.yaml --reader-token-env GITLAB_READER_TOKEN --publisher-token-env GITLAB_PUBLISHER_TOKEN --publisher-id <user-id> --permission-receipt <local-receipt.json>
-```
-
-This receipt is an explicit operator trust input, not an independently verified
-server attestation. Cirra never probes forbidden mutations to discover scope.
-The publisher maintains an advisory MR note; it does not create commit statuses
-or external pipelines. Existing `.env` files are not implicitly loaded.
-
-The replacement sandbox reader token now supports the branch and MR diff-version
-reads required by collection. [Sandbox MR !1](https://gitlab.com/mdn87/cirra-sandbox/-/merge_requests/1)
-has been collected, reviewed automatically and merged. A separate scoped token
-published one maintained note using the operator-confirmed permission receipt.
-The account's identity verification is complete and native pipelines now run.
-See the live results below for the exact limits.
+GitLab collection and publication have been retired. Use
+`cirra show --run <run-id> --state-dir <saved-state>` to read an existing
+report. The original [sandbox acceptance evidence](#gitlab) records the
+provider and revisions. Offline validation of version 2 execution witnesses
+still checks the signature and the complete captured change identity.
 
 ## Forgejo and authenticated event intake
 
@@ -200,8 +159,8 @@ Quoted/ambiguous diff paths or missing patches remain coverage gaps. A status
 without a native creator retains `source_id: not_exposed` and cannot satisfy
 expected-source policy. Forgejo publication is not enabled.
 
-Event intake verifies GitHub/Forgejo HMAC signatures or GitLab's secret-token
-header before parsing the bounded payload. It stores delivery IDs, detects conflicting reuse, and deduplicates authenticated
+Event intake verifies the GitHub or Forgejo body signature before parsing the
+bounded payload. It stores delivery IDs, detects conflicting reuse, and deduplicates authenticated
 payload digests as well. Delivery headers themselves are not covered by body HMACs. Events supply only repository/change hints: Cirra fetches
 current state, ignores payload SHAs/diffs, and saves a snapshot. A repeated
 delivery reuses its receipt. Existing webhook infrastructure must deliver the
@@ -311,6 +270,8 @@ that commit and the accepted request ID. Cirra reconciled the request to one
 successful run on its first attempt. [GitHub workflow run](https://github.com/mdn87/cirra/actions/runs/44832190518).
 
 ### GitLab
+
+This section records pre-retirement runs on the deprecated provider.
 
 The private [sandbox MR !1](https://gitlab.com/mdn87/cirra-sandbox/-/merge_requests/1)
 adds the README and a native `test` job. Its final reviewed head was

@@ -35,7 +35,7 @@ def register(commands):
     request.add_argument("--tier", choices=("pr", "full", "release"), required=True)
     request.add_argument("--head", required=True, help="full commit ID to audit")
     request.add_argument("--base", help="full diff-base commit ID (pr tier only)")
-    request.add_argument("--change", type=int, help="pull/merge request number (pr tier)")
+    request.add_argument("--change", type=int, help="pull request number (pr tier)")
     request.add_argument("--ref", help="branch containing --head (release and full tiers)")
     request.add_argument("--repository-id", help="allowlisted repository, when several")
     request.add_argument("--state-dir", type=Path, default=Path(".cirra"))

@@ -79,30 +79,30 @@ def test_rate_limited_job_waits_for_reset_without_spending_an_attempt(tmp_path, 
         now = job["not_before"] + 1
 
 
-def test_gitlab_reader_preserves_reset_and_distinguishes_credential_refusal():
+def test_http_reader_preserves_reset_and_distinguishes_credential_refusal():
     from cirra.domain import ProviderAccessDenied, ProviderRateLimited
     from cirra.transport import JSONClient
 
     until = int(time.time()) + 86400
     client = JSONClient(
-        "https://gitlab.com", {}, opener=LimitedOpener(429, {"RateLimit-Reset": str(until)})
+        "https://provider.example", {}, opener=LimitedOpener(429, {"RateLimit-Reset": str(until)})
     )
     with pytest.raises(ProviderRateLimited) as refusal:
-        client.request("GET", "/api/v4/projects/42")
+        client.request("GET", "/repository")
     assert refusal.value.retry_at == until
     from email.utils import formatdate
 
     client = JSONClient(
-        "https://gitlab.com",
+        "https://provider.example",
         {},
         opener=LimitedOpener(429, {"Retry-After": formatdate(until, usegmt=True)}),
     )
     with pytest.raises(ProviderRateLimited) as refusal:
-        client.request("GET", "/api/v4/projects/42")
+        client.request("GET", "/repository")
     assert refusal.value.retry_at == until
-    client = JSONClient("https://gitlab.com", {}, opener=LimitedOpener(403, {}))
+    client = JSONClient("https://provider.example", {}, opener=LimitedOpener(403, {}))
     with pytest.raises(ProviderAccessDenied):
-        client.request("GET", "/api/v4/projects/42")
+        client.request("GET", "/repository")
 
 
 def health_state(tmp_path, *, heartbeat_age=10, attention_age=None, reconcile=None, used=1):

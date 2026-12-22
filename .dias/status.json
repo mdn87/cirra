@@ -2,19 +2,19 @@
   "schemaVersion": 1,
   "projectId": "cirra",
   "projectLabel": "Cirra",
-  "assessmentState": "scored",
+  "assessmentState": "unassessed",
   "assessmentScope": "current-milestone",
-  "percentComplete": 100,
-  "milestonePhase": "closeout",
+  "percentComplete": null,
+  "milestonePhase": "operational-proof",
   "portfolioGroup": "developer-tools",
   "displayPriority": 500,
-  "assessedAt": "2026-12-05T01:51:22Z",
+  "assessedAt": "2026-12-22T22:07:58Z",
   "confidence": "authoritative",
-  "currentMilestone": "Cirra v1.0.0 is published on GitHub with verified release assets.",
-  "remainingSummary": "Publication and asset verification are complete.",
-  "nextChipId": null,
+  "currentMilestone": "Retire deprecated GitLab support and verify the GitHub service on both HA origins.",
+  "remainingSummary": "Live retirement waits for Linux authority, recovery evidence and an approved enrolled route-set transition. Prior v1.0.0 release evidence remains in the board.",
+  "nextChipId": "cirra:retire-gitlab-provider",
   "source": {
-    "label": "GitHub release, annotated tag, successful native workflow and downloaded asset checksums",
-    "updatedAt": "2026-12-05"
+    "label": "Cirra HA reconciliation, queue census and coordinated deployment procedure",
+    "updatedAt": "2026-12-22"
   }
 }

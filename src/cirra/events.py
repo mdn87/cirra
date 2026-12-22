@@ -17,13 +17,8 @@ TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 
 def trusted_change(provider, change):
-    """Whether a GitHub pull request or GitLab merge request record may run automatically."""
-    if provider == "github":
-        return change.get("author_association") in TRUSTED_ASSOCIATIONS
-    # GitLab: only merge requests whose source branch lives in the target
-    # project, which requires Developer access to push.
-    source = change.get("source_project_id")
-    return source is not None and source == change.get("target_project_id")
+    """Only trusted GitHub authors may submit automatic service work."""
+    return provider == "github" and change.get("author_association") in TRUSTED_ASSOCIATIONS
 
 
 def authenticate(provider, raw, headers, secret):
@@ -34,25 +29,17 @@ def authenticate(provider, raw, headers, secret):
         raise CirraError("duplicate webhook header")
     if not isinstance(secret, str) or len(secret) < 16:
         raise CirraError("webhook secret must contain at least 16 characters")
-    if provider == "gitlab":
-        supplied = normalized.get("x-gitlab-token", "")
-        expected = secret
-        delivery = normalized.get("x-gitlab-event-uuid")
-        kind = normalized.get("x-gitlab-event")
+    expected = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    if provider == "github":
+        expected = "sha256=" + expected
+        supplied = normalized.get("x-hub-signature-256", "")
+        delivery, kind = normalized.get("x-github-delivery"), normalized.get("x-github-event")
+    elif provider == "forgejo":
+        supplied = normalized.get("x-forgejo-signature", normalized.get("x-gitea-signature", ""))
+        delivery = normalized.get("x-forgejo-delivery", normalized.get("x-gitea-delivery"))
+        kind = normalized.get("x-forgejo-event", normalized.get("x-gitea-event"))
     else:
-        expected = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
-        if provider == "github":
-            expected = "sha256=" + expected
-            supplied = normalized.get("x-hub-signature-256", "")
-            delivery, kind = normalized.get("x-github-delivery"), normalized.get("x-github-event")
-        elif provider == "forgejo":
-            supplied = normalized.get(
-                "x-forgejo-signature", normalized.get("x-gitea-signature", "")
-            )
-            delivery = normalized.get("x-forgejo-delivery", normalized.get("x-gitea-delivery"))
-            kind = normalized.get("x-forgejo-event", normalized.get("x-gitea-event"))
-        else:
-            raise CirraError("unsupported webhook provider")
+        raise CirraError("unsupported webhook provider")
     # compare_digest raises TypeError for non-ASCII str; such a header cannot match.
     if (
         not isinstance(supplied, str)
@@ -66,20 +53,14 @@ def authenticate(provider, raw, headers, secret):
 
 def event_hint(provider, instance, raw, headers, secret, config):
     delivery, kind = authenticate(provider, raw, headers, secret)
-    if kind != ("Merge Request Hook" if provider == "gitlab" else "pull_request"):
-        raise CirraError(
-            "unsupported webhook event; only pull/merge request refresh hints are accepted"
-        )
+    if kind != "pull_request":
+        raise CirraError("unsupported webhook event; only pull request refresh hints are accepted")
     try:
         payload = json.loads(raw, object_pairs_hook=unique_object)
-        repo = payload["project"] if provider == "gitlab" else payload["repository"]
+        repo = payload["repository"]
         repository_id = str(number(repo["id"], "repository ID", 1, 2**63 - 1, integral=True))
-        name = repo["path_with_namespace"] if provider == "gitlab" else repo["full_name"]
-        change = (
-            payload["object_attributes"]["iid"]
-            if provider == "gitlab"
-            else payload["pull_request"]["number"]
-        )
+        name = repo["full_name"]
+        change = payload["pull_request"]["number"]
         number(change, "change number", 1, 2**31 - 1, integral=True)
     except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
         raise CirraError("webhook does not contain a usable repository/change identity") from None

@@ -10,6 +10,31 @@ SSH identities. It targets these two hosts only. The standalone
 `deploy-release.sh` refuses this topology. No database migration, enrollment,
 quorum reset, credential change, or retained-state deletion is part of a release.
 
+## Retiring a GitLab route
+
+GitLab is deprecated. The new service rejects an old GitLab route during
+configuration loading, before starting a worker or binding a receiver. New
+installations use the GitHub-only service example.
+
+For an existing HA pair, verify the shared pending count and each origin's
+private review, audit and uncertain-publication records before retirement.
+Keep old captures, signed witnesses, receipts and their backups. Record the
+full release SHA, both private configuration revisions and the current owner.
+
+The enrolled inbox binds the complete route set. Removing a route on one or
+both hosts changes that identity. Ordinary releases can update observer pins
+but cannot migrate the enrolled route set. Keep the previous release serving
+until there is an approved coordinated route-set transition. Keep quorum
+verification, daily counters and the original enrollment intact. The release
+sequence below also requires Linux authority and a fresh recoverable backup.
+
+After a coordinated retirement, inspect scheduled reconciliation on the active
+worker before and after the former reader retry deadline. Each pass must show
+a completed GitHub result with a jobs list and no error, branch error or
+deferred deadline. Verify that GitLab is absent, both receivers are ready and
+the normal health command stays healthy. Use existing delivery and publication
+records to check GitHub intake, recovery and local CI/review.
+
 ## Stage and check
 
 Commit and validate the release, land its PR, then use its full immutable SHA:

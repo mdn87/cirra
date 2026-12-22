@@ -13,7 +13,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from cirra import provenance
-from cirra.domain import CirraError, canonical, digest, fields, number, string, timestamp, utc_now
+from cirra.domain import (
+    CirraError,
+    canonical,
+    digest,
+    fields,
+    number,
+    require_github,
+    string,
+    timestamp,
+    utc_now,
+)
 from cirra.github import API_VERSION, check_from, check_summary_digest, record
 from cirra.locking import change_lock
 from cirra.observer_process import run_control
@@ -336,10 +346,11 @@ def observe(
     require_state_owner(state_dir)
     change = data["change"]
     provider = change["provider"]
-    if provider not in ("github", "gitlab") or change["instance"] != f"https://{provider}.com":
-        raise CirraError("independent Docker observation supports GitHub and GitLab")
-    if (provider == "github") != (publisher is not None):
-        raise CirraError("only GitHub observation uses a native check publisher")
+    require_github(provider)
+    if change["instance"] != "https://github.com" or publisher is None:
+        raise CirraError(
+            "GitHub observation requires the GitHub origin and a native check publisher"
+        )
     provenance.sign(
         {"version": 1, "witness": "validation", "observed_at": utc_now(), "checks": []}, key
     )
@@ -347,7 +358,7 @@ def observe(
         "repository": {k: change[k] for k in ("provider", "instance", "repository_id")},
         "head": change["head_sha"],
         "definition": policy["definition_digest"],
-        **({"app_id": publisher.app_id} if publisher else {"source_id": "cirra/docker"}),
+        "app_id": publisher.app_id,
     }
     identifier = digest(identity)
     root = Path(state_dir).resolve() / "observer"
@@ -389,8 +400,7 @@ def observe(
                 "parents": parents,
                 "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
             }
-            if provider == "github":
-                saved["publication_id"] = execution_id
+            saved["publication_id"] = execution_id
             write_receipt(path, saved)
             execution = (executor or DockerExecutor()).run(policy, archive, directory, name)
             saved.update(state="executed", execution=execution)
@@ -410,17 +420,13 @@ def observe(
             "associated_sha": change["head_sha"],
             "provenance": {"trusted": False, "tested_sha": None, "parents": []},
             "trigger": "independent_observer",
-            "url": f"https://{provider}.com/{data['collection']['repository']}/"
-            + ("pull/" if provider == "github" else "-/merge_requests/")
-            + change["change_id"],
+            "url": f"https://github.com/{data['collection']['repository']}/pull/{change['change_id']}",
             "observed_at": utc_now(),
             "started_at": saved["started_at"],
         }
         if data["collection"].get("branch"):
             standalone["url"] = (
-                f"https://{provider}.com/{data['collection']['repository']}/"
-                + ("commit/" if provider == "github" else "-/commit/")
-                + change["head_sha"]
+                f"https://github.com/{data['collection']['repository']}/commit/{change['head_sha']}"
             )
         local_receipt = root / (identifier + "-execution-witness.json")
         write_receipt(
@@ -450,21 +456,13 @@ def observe(
         )
         if on_execution:
             on_execution(local_receipt)
-        if provider == "gitlab":
-            # GitLab commit-status writes can create pipelines and affect merge
-            # eligibility. Retain our own signed execution instead; the maintained
-            # advisory MR note is the only remote publication.
-            check = standalone
-        else:
-            check = publish_observation(publisher, change, identifier, result, saved, path, policy)
+        check = publish_observation(publisher, change, identifier, result, saved, path, policy)
         statement = {
-            "version": 2 if provider == "gitlab" else 1,
-            **({"change": change} if provider == "gitlab" else {}),
+            "version": 1,
             "witness": "Cirra independent Docker supervisor",
             "observed_at": utc_now(),
             "checks": [
                 {
-                    **({"check": check} if provider == "gitlab" else {}),
                     "binding": provenance.binding(change, check),
                     "tested_sha": change["head_sha"],
                     "parents": saved["parents"],
@@ -478,7 +476,7 @@ def observe(
         }
         write_receipt(receipt_path, provenance.sign(statement, key))
         saved.update(
-            state="observed" if provider == "gitlab" else "published",
+            state="published",
             native_id=check["native_id"],
             receipt_path=str(receipt_path),
         )

@@ -133,18 +133,81 @@ def test_canonical_choice_persists_and_missing_object_can_be_recreated_explicitl
     assert receipt["canonical_id"] is None
 
 
-def test_gitlab_maintains_one_note_across_head_changes(inputs, fixture_data, tmp_path):
+def test_saved_gitlab_report_is_readable_but_cannot_be_published(
+    inputs, fixture_data, tmp_path, capsys
+):
+    from cirra.cli import main
+
     provider, config = captured(inputs, fixture_data)
     provider.snapshot = replace(provider.snapshot, provider="gitlab", instance="https://gitlab.com")
-    store, writer = Store(tmp_path / "state"), Publisher()
-    first, _ = review(provider, config, store)
-    one = publish(store, config, first["run_id"], lambda: provider, writer)
-    provider.snapshot = replace(provider.snapshot, head_sha="a" * 40)
-    second, _ = review(provider, config, store)
-    two = publish(store, config, second["run_id"], lambda: provider, writer)
+    state = tmp_path / "state"
+    store = Store(state)
+    report, _ = review(provider, config, store)
+    args = ["--run", report["run_id"], "--state-dir", str(state)]
+    assert main(["show", *args, "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["snapshot"] == report["snapshot"]
+    assert main(["show", *args]) == 0
+    assert report["run_id"] in capsys.readouterr().out
     assert (
-        one["native_id"] == two["native_id"] and one["metadata"]["slot"] == two["metadata"]["slot"]
+        main(
+            [
+                "publish",
+                *args,
+                "--config",
+                config.path,
+                "--publisher-id",
+                "42",
+                "--reader-token-env",
+                "NEVER_READ_RETIRED_CREDENTIAL",
+            ]
+        )
+        == 2
     )
+    assert "GitLab is deprecated" in capsys.readouterr().err
+    with pytest.raises(CirraError, match="deprecated"):
+        publish(store, config, report["run_id"], lambda: pytest.fail("live refresh"), Publisher())
+    assert not (state / "publication").exists()
+    request = tmp_path / "request.json"
+    assert (
+        main(
+            [
+                "plan-release",
+                *args,
+                "--workflow-id",
+                "1",
+                "--ref",
+                "main",
+                "--config",
+                config.path,
+                "--output",
+                str(request),
+            ]
+        )
+        == 2
+    )
+    assert "GitLab is deprecated" in capsys.readouterr().err and not request.exists()
+    request.write_text(json.dumps({"snapshot": report["snapshot"]}))
+    assert (
+        main(
+            [
+                "dispatch-release",
+                "--request",
+                str(request),
+                "--config",
+                config.path,
+                "--state-dir",
+                str(state),
+                "--app-id",
+                "7",
+                "--installation-id",
+                "5",
+                "--app-key-env",
+                "NEVER_READ_RETIRED_CREDENTIAL",
+            ]
+        )
+        == 2
+    )
+    assert "GitLab is deprecated" in capsys.readouterr().err
 
 
 def test_changed_delivery_header_does_not_bypass_authenticated_payload_dedup(tmp_path):

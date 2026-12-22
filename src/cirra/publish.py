@@ -1,13 +1,11 @@
 """Explicit advisory writes with durable intents, ownership checks and reconciliation."""
 
-import hashlib
 import json
 import os
 import time
 import uuid
-from pathlib import Path
 
-from cirra.domain import CirraError, canonical, digest, fields, number, timestamp, utc_now
+from cirra.domain import CirraError, canonical, digest, number, require_github, utc_now
 from cirra.github import API_VERSION, check_summary_digest, native_id, record, repository_name
 from cirra.policy import assess_checks
 from cirra.publication_fence import PublicationFence, require_send, require_state_owner
@@ -16,51 +14,6 @@ from cirra.transport import JSONClient, RemoteUncertain, pages
 
 NAME = "cirra/review"
 TITLE = "Cirra advisory review"
-
-
-def verify_gitlab_permission_receipt(path, token, repository_id, principal_id):
-    """Require the operator's token-setup evidence where introspection is unavailable.
-
-    GitLab fine-grained tokens may intentionally lack User/Personal access token
-    read. A UI-verified receipt is an explicit trust input, never inferred from a
-    successful read or an unsafe probe of merge/write endpoints.
-    """
-    raw = Path(path).read_bytes()
-    if len(raw) > 16384:
-        raise CirraError("publisher permission receipt exceeds 16 KiB")
-    try:
-        value = json.loads(raw)
-    except (ValueError, UnicodeError):
-        raise CirraError("invalid publisher permission receipt") from None
-    fields(
-        value,
-        [
-            "version",
-            "instance",
-            "repository_id",
-            "principal_id",
-            "token_sha256",
-            "checked_at",
-            "evidence",
-            "note_read_create_update",
-            "no_merge_or_repository_write",
-        ],
-        label="permission receipt",
-    )
-    if (
-        value["version"] != 1
-        or value["instance"] != "https://gitlab.com"
-        or value["repository_id"] != str(repository_id)
-        or value["principal_id"] != str(principal_id)
-        or value["token_sha256"] != hashlib.sha256(token.encode()).hexdigest()
-        or value["note_read_create_update"] is not True
-        or value["no_merge_or_repository_write"] is not True
-        or not isinstance(value["evidence"], str)
-        or not value["evidence"].strip()
-    ):
-        raise CirraError("publisher credential lacks matching operator-verified scope evidence")
-    timestamp(value["checked_at"])
-    return value
 
 
 def marker(metadata):
@@ -199,47 +152,6 @@ class GitHubPublisher:
         return result
 
 
-class GitLabPublisher:
-    def __init__(self, client, principal_id):
-        self.client, self.principal_id = client, str(principal_id)
-        number(int(self.principal_id), "publisher user ID", 1, 2**63 - 1, integral=True)
-
-    def find(self, report, slot):
-        found = pages(self.client.get, f"merge_requests/{report['snapshot']['change_id']}/notes")
-        return [
-            {
-                "id": native_id(item.get("id")),
-                "metadata": metadata_from(item.get("body")),
-                "body_digest": digest(item["body"]),
-            }
-            for item in found
-            if str(record(item.get("author")).get("id")) == self.principal_id
-            and not item.get("system")
-            and (metadata_from(item.get("body")) or {}).get("slot") == slot
-        ]
-
-    def write(self, report, metadata, identifier=None):
-        body = summary_text(report, metadata)
-        require_send("advisory", metadata.get("slot"), digest(body), identifier)
-        item = self.client.note(int(report["snapshot"]["change_id"]), body, identifier)
-        if (
-            not isinstance(item, dict)
-            or not isinstance(item.get("author"), dict)
-            or type(item.get("id")) is not int
-            or not 1 <= item["id"] <= 2**63 - 1
-        ):
-            raise RemoteUncertain("GitLab returned a malformed write acknowledgement")
-        if (
-            str(item.get("author", {}).get("id")) != self.principal_id
-            or item.get("system")
-            or (identifier is not None and str(item["id"]) != identifier)
-        ):
-            raise RemoteUncertain("GitLab write acknowledgement failed ownership validation")
-        if item.get("body") != body:
-            raise RemoteUncertain("GitLab note body does not match the advisory write")
-        return {"id": native_id(item["id"]), "metadata": metadata, "body_digest": digest(body)}
-
-
 def sync_directory(path):
     """Commit directory entries on POSIX after moving a durable receipt into place."""
     if os.name == "posix":
@@ -374,9 +286,7 @@ def matches_saved_body(store, remote, receipt, snapshot):
     if historical is None or historical["analysis_digest"] != metadata.get("analysis_digest"):
         return False
     saved_snapshot = historical["snapshot"]
-    identity = ("provider", "instance", "repository_id", "change_id")
-    if snapshot["provider"] != "gitlab":
-        identity += ("head_sha",)
+    identity = ("provider", "instance", "repository_id", "change_id", "head_sha")
     if any(saved_snapshot[k] != snapshot[k] for k in identity) or any(
         saved_snapshot[k] != metadata.get(k) for k in ("head_sha", "target_sha", "diff_base_sha")
     ):
@@ -406,6 +316,7 @@ def publish(
     require_state_owner(store.path.parent)
     original = store.latest_report(run_id)
     snap = original["snapshot"]
+    require_github(snap["provider"])
     change_key = digest(
         [snap[key] for key in ("provider", "instance", "repository_id", "change_id")]
     )
@@ -429,9 +340,7 @@ def publish(
             collection=provider.collection,
         )
         store.save_report(claim, report)
-        keys = ("provider", "instance", "repository_id", "change_id")
-        if snap["provider"] != "gitlab":
-            keys += ("head_sha",)
+        keys = ("provider", "instance", "repository_id", "change_id", "head_sha")
         slot = digest(
             {
                 **{key: snap[key] for key in keys},
@@ -441,7 +350,7 @@ def publish(
         )
         path = store.path.parent / "publication" / f"{slot}.json"
         fence = PublicationFence("advisory", slot)
-        if fence.owner is not None and type(publisher) not in (GitHubPublisher, GitLabPublisher):
+        if fence.owner is not None and type(publisher) is not GitHubPublisher:
             raise CirraError("shared publication requires a supported native advisory writer")
         if fence.owner is not None and (retry_uncertain or canonical_id):
             raise CirraError("shared publication cannot override an uncertain native slot")
@@ -457,11 +366,7 @@ def publish(
                 "multiple owned publications found; select --canonical-id after inspection"
             )
         remote = found[0] if found else None
-        native_check = (
-            (publisher.principal_id, remote["id"], snap["head_sha"])
-            if remote and snap["provider"] == "github"
-            else None
-        )
+        native_check = (publisher.principal_id, remote["id"], snap["head_sha"]) if remote else None
         content_digest = (
             coordinated_content_digest(report, native_check) if fence.owner is not None else None
         )
