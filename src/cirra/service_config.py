@@ -83,6 +83,7 @@ class ServiceConfig:
     max_retry_seconds: float = 3600
     reconcile_seconds: float = 0
     coordination: QuorumConfig | None = None
+    retired_gitlab: tuple[str, str, str, str] | None = None
 
 
 def intake_policy_digest(item, directory, policy):
@@ -113,7 +114,17 @@ def intake_policy_digest(item, directory, policy):
 def load_service(path):
     path = Path(path).resolve()
     data, _ = read_yaml(path)
-    fields(data, ["version", "routes"], ["worker", "coordination"], label="service configuration")
+    return service_document(path, data)
+
+
+def service_document(path, data):
+    """Validate the installed document or a projected HA configuration before switching."""
+    fields(
+        data,
+        ["version", "routes"],
+        ["worker", "coordination", "retired_gitlab"],
+        label="service configuration",
+    )
     if type(data["version"]) is not int or data["version"] != 1:
         raise CirraError("unsupported service configuration version")
     if not isinstance(data["routes"], list) or not 1 <= len(data["routes"]) <= 32:
@@ -251,4 +262,22 @@ def load_service(path):
     coordination = (
         QuorumConfig.load(path.parent, data["coordination"]) if "coordination" in data else None
     )
-    return ServiceConfig(routes=routes, coordination=coordination, **settings)
+    retired = None
+    if "retired_gitlab" in data:
+        row = data["retired_gitlab"]
+        fields(row, ["name", "repository_id", "intake_digest"], [], label="retired GitLab identity")
+        name = string(row["name"], "retired route name", 64)
+        repo = string(row["repository_id"], "retired repository ID")
+        original = string(row["intake_digest"], "retired intake digest", 64)
+        if (
+            not coordination
+            or name in routes
+            or not re.fullmatch(r"[a-z][a-z0-9-]*", name)
+            or not re.fullmatch(r"[1-9][0-9]*", repo)
+            or not re.fullmatch(r"[0-9a-f]{64}", original)
+        ):
+            raise CirraError("invalid retired GitLab identity for coordinated intake")
+        retired = (name, "gitlab", repo, original)
+    return ServiceConfig(
+        routes=routes, coordination=coordination, retired_gitlab=retired, **settings
+    )

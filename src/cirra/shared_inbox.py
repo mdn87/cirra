@@ -46,6 +46,13 @@ class SharedInbox:
         if not isinstance(key, str) or len(key.encode()) < 32:
             raise CirraError("shared intake needs its private routing key on both data hosts")
         self.secret = key.encode()
+        enrolled = [
+            (r.name, r.provider, r.repository_id, intake_digest(r)) for r in self.routes.values()
+        ]
+        # Preserve the original enrollment HMAC without adding an executable route.
+        self.retired = getattr(config, "retired_gitlab", None)
+        if self.retired:
+            enrolled.append(self.retired)
         self.policy = self.opaque(
             [
                 "intake-v1",
@@ -54,10 +61,7 @@ class SharedInbox:
                 config.max_attempts,
                 config.coordination.preferred_node,
                 config.coordination.standby_node,
-                sorted(
-                    (r.name, r.provider, r.repository_id, intake_digest(r))
-                    for r in self.routes.values()
-                ),
+                sorted(enrolled),
             ]
         )
         self.by_id = {self.route_id(route): route for route in self.routes.values()}
@@ -75,6 +79,8 @@ class SharedInbox:
         return self.opaque(["change", self.route_id(route), change])
 
     def initialize(self, owner):
+        if self.retired:
+            raise CirraError("retired intake identities require an existing enrollment")
         if not owner.compare({CONFIG: None, COUNT: None}, {CONFIG: self.policy, COUNT: "0"}):
             if owner.get(CONFIG) != self.policy or owner.get(COUNT) is None:
                 raise CirraError(
@@ -126,6 +132,8 @@ class SharedInbox:
 
     def admit(self, route, hint):
         """The voter record alone identifies the accepted job even if this host vanishes."""
+        if self.retired and self.routes.get(route.name) != route:
+            raise CirraError("route is not active for shared intake")
         change = number(hint["change"], "pull request number", 1, 2**31 - 1, integral=True)
         receipt = hint["payload_digest"]
         if not isinstance(receipt, str) or not HEX.fullmatch(receipt):

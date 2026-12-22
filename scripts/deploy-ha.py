@@ -127,7 +127,7 @@ def deployment_paths(p):
     return paths
 
 
-def planned_files(p, release):
+def planned_files(p, release, *, runtime_only=False):
     pattern = (
         rb"/Users/matt/\.local/share/cirra-standby/releases/[0-9a-f]{40}"
         if p.mac
@@ -150,6 +150,8 @@ def planned_files(p, release):
             )
         if changed != raw:
             files[path] = changed
+    if runtime_only:
+        return files
     code = """
 import base64,json,sys
 from cirra.pins import upgrade_files
@@ -161,6 +163,78 @@ print(json.dumps({str(k):base64.b64encode(v).decode() for k,v in updates.items()
     )
     files.update({Path(k): base64.b64decode(v) for k, v in pins.items()})
     return files
+
+
+def retirement_plan(p, release, *, paused, installed=False):
+    """Use the installed parser for the legacy identity, never the candidate's routes."""
+    identity = None
+    if not installed:
+        legacy = """
+import json,sys
+from cirra.service_config import load_service
+from cirra.shared_inbox import intake_digest
+cfg=load_service(sys.argv[1])
+route=cfg.routes["cirra-gitlab"]
+if (set(cfg.routes)!={"cirra-github","cirra-gitlab"} or route.provider!="gitlab"
+    or route.repository!="mdn87/cirra-sandbox"):
+    raise ValueError("unexpected legacy enrollment")
+print(json.dumps(dict(name=route.name,repository_id=route.repository_id,
+                      intake_digest=intake_digest(route))))
+"""
+        identity = json.loads(
+            run([str(p.current / ".venv/bin/python"), "-I", "-B", "-c", legacy, str(p.config)])
+        )
+    script = """
+import sys,base64,json,yaml
+from pathlib import Path
+from cirra.pins import upgrade_files
+from cirra.retirement import binding_updates, check_transition
+from cirra.service_config import service_document,load_service
+request=json.load(sys.stdin)
+path=Path(request["config"]).resolve()
+wrapper=Path(request["wrapper"])
+updates={}
+if request["identity"]:
+    updates=upgrade_files(path,retirement=request["identity"])
+    cfg=service_document(path,yaml.safe_load(updates[path]))
+    updates.update(binding_updates(wrapper,base64.b64decode(request["source"]),
+                                   request["host"]=="intelmac"))
+else:
+    cfg=load_service(path)
+proof=check_transition(cfg,request["state"],request["host"],paused=request["paused"])
+print(json.dumps([proof,{str(k):base64.b64encode(v).decode() for k,v in updates.items()}]))
+"""
+    files = planned_files(p, release, runtime_only=True) if not installed else {}
+    payload = {
+        "config": str(p.config),
+        "state": str(p.state),
+        "host": p.host,
+        "paused": paused,
+        "identity": identity,
+        "wrapper": str(p.wrapper),
+        "source": base64.b64encode(files.get(p.wrapper, p.wrapper.read_bytes())).decode(),
+    }
+    proof, changes = json.loads(
+        run(
+            [str(release / ".venv/bin/python"), "-I", "-B", "-c", script],
+            input=json.dumps(payload).encode(),
+        )
+    )
+    files.update({Path(k): base64.b64decode(v) for k, v in changes.items()})
+    fingerprint = hashlib.sha256()
+    for path, data in sorted(files.items()):
+        if path.is_symlink():
+            raise ValueError("unexpected symlink in retirement plan")
+        fingerprint.update(str(path).encode())
+        fingerprint.update(
+            hashlib.sha256(path.read_bytes()).digest() if path.exists() else bytes(32)
+        )
+        fingerprint.update(hashlib.sha256(data).digest())
+    return files, {
+        "enrollment": proof,
+        "plan": fingerprint.hexdigest(),
+        "previous": p.current.resolve(strict=True).name,
+    }
 
 
 def atomic_bytes(path, raw, *, mode=0o600, uid=None, gid=None):
@@ -242,6 +316,59 @@ class Controller:
             return True
         raise ValueError("cannot establish whether the service is stopped")
 
+    def mac_children(self, role):
+        # Glas can launch Cirra in a process group independent of launchd.
+        suffix = [
+            "-I",
+            "-B",
+            "-m",
+            "cirra",
+            "worker" if role == "worker" else "serve-webhooks",
+            "--service-config",
+            str(self.p.config),
+            "--state-dir",
+            str(self.p.state),
+        ]
+        if role == "webhook":
+            suffix.extend(["--port", "18796"])
+        result = {}
+        for row in (
+            run(["/bin/ps", "-ww", "-Ao", "uid,pid,lstart,command"])
+            .decode(errors="replace")
+            .splitlines()
+        ):
+            parts = row.split()
+            if (
+                len(parts) > 7
+                and parts[0] == str(os.getuid())
+                and Path(parts[7]).name in ("python", "Python", "python3")
+                and parts[8:] == suffix
+            ):
+                result[int(parts[1])] = parts[2:8]
+        return result
+
+    def unload_mac(self, role, expected_pid=None):
+        children = self.mac_children(role)
+        if role == "webhook" and not children:
+            # Rollback must also unload a candidate which failed before it could bind.
+            run(["launchctl", "bootout", self.domain + "/" + self.label(role)])
+            if self.mac_children(role):
+                raise ValueError("a receiver appeared during unload")
+            return
+        if len(children) != 1 or (expected_pid is not None and expected_pid not in children):
+            raise ValueError("cannot verify the exact Cirra service process before unloading")
+        pid, identity = next(iter(children.items()))
+        run(["launchctl", "bootout", self.domain + "/" + self.label(role)])
+        remaining = self.mac_children(role)
+        if remaining.get(pid) == identity:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + 35
+        while self.mac_children(role):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("the previous Cirra process has not exited")
+            time.sleep(0.5)
+
     def stop_worker(self):
         if not self.active("worker"):
             return
@@ -249,7 +376,9 @@ class Controller:
             status = json.loads((self.p.state / "worker-status.json").read_bytes())
             if status.get("state") != "standby":
                 raise ValueError("return authority to Linux before unloading the Mac worker")
-            run(["launchctl", "bootout", self.domain + "/" + self.label("worker")])
+            if type(status.get("pid")) is not int:
+                raise ValueError("cannot verify the Mac worker heartbeat")
+            self.unload_mac("worker", status["pid"])
         else:
             # The installed handler finishes the bounded pass. Never force-kill it.
             status = json.loads((self.p.state / "worker-status.json").read_bytes())
@@ -300,7 +429,9 @@ class Controller:
         if self.p.mac:
             for role in ("webhook",):
                 if self.active(role):
-                    run(["launchctl", "bootout", self.domain + "/" + self.label(role)])
+                    self.unload_mac(role)
+                elif self.mac_children(role):
+                    raise ValueError("a previous receiver is still running")
                 run(
                     [
                         "launchctl",
@@ -716,7 +847,7 @@ def remote_action(params):
     global DIAGNOSTICS
     os.umask(0o077)
     p = profile(params["host"])
-    if params["action"] in ("probe", "preview"):
+    if params["action"] in ("probe", "preview", "retirement-plan", "retirement-check"):
         return _remote_action(params)
     p.journals.mkdir(parents=True, exist_ok=True, mode=0o700)
     DIAGNOSTICS = p.journals
@@ -761,6 +892,30 @@ def _remote_action(params):
         return stage(p, sha, params["archive"], params["archive_sha256"])
     release = p.releases / sha
     compatibility(p, release)
+    if action in ("retirement-plan", "retirement-check", "retirement-switch"):
+        controller.ready()
+        if json.loads((release / ".ha-install.json").read_bytes())["sha"] != sha:
+            raise ValueError("unverified staged release")
+        paused = params.get("paused", True)
+        if controller.active("worker") == paused or (
+            p.mac and bool(controller.mac_children("worker")) == paused
+        ):
+            raise ValueError("unexpected worker state during retirement")
+        if p.mac and len(controller.mac_children("webhook")) != 1:
+            raise ValueError("cannot identify the Mac receiver")
+        if action != "retirement-switch":
+            installed = action == "retirement-check"
+            if installed and p.current.resolve(strict=True) != release:
+                raise ValueError("the expected release is not active")
+            _, plan = retirement_plan(p, release, paused=paused, installed=installed)
+            return plan
+        if not paused or not params.get("peer_healthy"):
+            raise ValueError("verify paused workers and the healthy peer first")
+        with controller.maintenance_paused(), controller.origin_drained(params.get("peer_ingress")):
+            files, plan = retirement_plan(p, release, paused=True)
+            if plan != params["expected"]:
+                raise ValueError("the approved retirement plan has changed")
+            return activate(p, release, files, controller, peer_healthy=True)
     files = planned_files(p, release)
     if action == "preview":
         return {
@@ -814,6 +969,61 @@ def dispatch(params):
     return result
 
 
+def peer_evidence(host):
+    peer = next(item for item in HOSTS if item != host)
+    evidence = dispatch({"action": "probe", "host": peer})
+    if not evidence["healthy"] or evidence["worker_active"]:
+        raise ValueError("pause both workers and verify peer readiness")
+    return {"peer_healthy": True, "peer_ingress": evidence["ingress"]}
+
+
+def retire_pair(sha, *, preview):
+    """The only retirement entry point addresses both origins, never a single host."""
+    if not SHA.fullmatch(sha or ""):
+        raise ValueError("retirement requires a full release SHA")
+    order = ("intelmac", "lugos-host")
+    plans = {}
+    for host in order:
+        plans[host] = dispatch(
+            {"action": "retirement-plan", "host": host, "sha": sha, "paused": not preview}
+        )
+    if any(plans[order[0]][key] != plans[order[1]][key] for key in ("enrollment", "previous")):
+        raise ValueError("the two origins disagree on enrollment, backup, or previous release")
+    if preview:
+        return {"release": sha, "compatible": list(order), "previous": plans[order[0]]["previous"]}
+    changed = {}
+    try:
+        for host in order:
+            changed[host] = dispatch(
+                {
+                    "action": "retirement-switch",
+                    "host": host,
+                    "sha": sha,
+                    "expected": plans[host],
+                    **peer_evidence(host),
+                }
+            )
+        # Catch deliveries accepted by the last legacy receiver during the switch.
+        for host in order:
+            result = dispatch(
+                {"action": "retirement-check", "host": host, "sha": sha, "paused": True}
+            )
+            if result["enrollment"] != plans[host]["enrollment"]:
+                raise ValueError("retirement evidence changed during activation")
+    except Exception:
+        for host in reversed(changed):
+            dispatch(
+                {
+                    "action": "rollback",
+                    "host": host,
+                    "transaction": changed[host]["transaction"],
+                    **peer_evidence(host),
+                }
+            )
+        raise
+    return changed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -826,12 +1036,23 @@ def main():
             "probe",
             "worker-stop",
             "worker-start",
+            "preview-retirement",
+            "retire-gitlab",
         ),
     )
-    parser.add_argument("--host", choices=HOSTS, required=True)
+    parser.add_argument("--host", choices=HOSTS)
     parser.add_argument("--sha")
     parser.add_argument("--transaction")
     args = parser.parse_args()
+    if args.action in ("preview-retirement", "retire-gitlab"):
+        if args.host or args.transaction:
+            parser.error("retirement requires both hosts and does not accept a transaction")
+        print(
+            json.dumps(retire_pair(args.sha, preview=args.action == "preview-retirement"), indent=2)
+        )
+        return
+    if not args.host:
+        parser.error("this action requires --host")
     params = vars(args)
     if args.action == "stage":
         if not SHA.fullmatch(args.sha or ""):
@@ -842,12 +1063,7 @@ def main():
             archive_sha256=hashlib.sha256(archive).hexdigest(),
         )
     if args.action in ("activate", "rollback"):
-        peer = next(host for host in HOSTS if host != args.host)
-        evidence = dispatch({"action": "probe", "host": peer})
-        if evidence["worker_active"]:
-            parser.error("pause both workers before activation or rollback")
-        params["peer_healthy"] = evidence["healthy"]
-        params["peer_ingress"] = evidence["ingress"]
+        params.update(peer_evidence(args.host))
     print(json.dumps(dispatch(params), indent=2))
 
 
