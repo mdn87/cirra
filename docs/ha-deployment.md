@@ -26,7 +26,16 @@ for the enrolled Cirra pair. It retains the original GitLab name, repository ID
 and intake digest as inert `retired_gitlab` metadata. This preserves the
 existing quorum policy and daily counters. Only the GitHub route can receive
 or execute work. The transaction removes the old runtime bindings from the
-two launchers and their manifests. It leaves stored credentials alone.
+two launchers and their runtime manifests. It leaves stored credentials alone.
+
+The Mac verifies seven authorized IDs across the original webhook, worker and
+witness grant manifests. Preserve those files and the native grant verifier.
+Before and after switching, run the native `authorize-glas --scope` check in
+the Glas interpreter under each service identity. All seven must be present.
+The Mac launch agents use separate runtime manifests containing exactly the
+approved GitHub and witness bindings for each role. The transaction checks
+those subsets against the original grants before and after activation. A
+missing grant stops the release.
 
 First confirm Linux has the current worker lease and private authority under
 the native worker identity. Verify the latest Linux backup, its independent

@@ -277,3 +277,62 @@ def test_single_host_retirement_is_not_an_operator_action(monkeypatch):
     with pytest.raises(SystemExit) as error:
         DEPLOY["main"]()
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize("fault", [None, "ids", "mapping", "launcher", "collision", "consumer"])
+def test_mac_preserves_grant_and_launches_only_the_exact_subset(tmp_path, fault):
+    import plistlib
+
+    profile = SimpleNamespace(wrapper=tmp_path / "run.py", units=tmp_path)
+    files = {}
+    saved = {}
+    for role, names in {
+        "webhook": ["GITHUB_WEBHOOK", "CIRRA_GITLAB_WEBHOOK_SECRET"],
+        "worker": [
+            "GITHUB_READER",
+            "GITLAB_TOKEN",
+            "GITLAB_PUBLISHER_TOKEN",
+            "GITHUB_APP",
+            "WITNESS",
+        ],
+        "witness": ["WITNESS"],
+    }.items():
+        original = tmp_path / f"cirra-{role}.manifest.json"
+        doc = {
+            "consumer": {"host": "intelmac", "project": "cirra"},
+            "secrets": [{"env": name, "secret_id": name} for name in names],
+        }
+        if fault == "ids" and role == "witness":
+            doc["secrets"][0]["secret_id"] = "unexpected"
+        if fault == "consumer" and role == "worker":
+            doc["consumer"]["host"] = "other"
+        saved[original] = json.dumps(doc).encode()
+        original.write_bytes(saved[original])
+        if role == "witness":
+            continue
+        launcher = "unrecognized" if fault == "launcher" else "glas-noninteractive"
+        env = dict(GLAS_MANIFEST=str(original), GLAS_PYTHON=str(tmp_path / launcher))
+        (tmp_path / f"foo.newman.cirra-ha-{role}.plist").write_bytes(
+            plistlib.dumps({"EnvironmentVariables": env})
+        )
+        doc["secrets"] = [row for row in doc["secrets"] if "GITLAB" not in row["env"]]
+        if fault == "mapping":
+            doc["secrets"][0]["secret_id"] = "other"
+        files[original] = json.dumps(doc).encode()
+    if fault == "collision":
+        (tmp_path / "cirra-worker.runtime.manifest.json").write_bytes(b"unknown")
+    plan = DEPLOY["mac_runtime_manifests"]
+    if fault:
+        with pytest.raises(ValueError):
+            plan(profile, files, installed=False)
+        return
+    plan(profile, files, installed=False)
+    assert len(files) == 4 and not set(files).intersection(saved)
+    for path, raw in files.items():
+        assert b"GITLAB" not in raw
+        path.write_bytes(raw)
+    assert all(path.read_bytes() == raw for path, raw in saved.items())
+    plan(profile, {}, installed=True)
+    (tmp_path / "cirra-webhook.runtime.manifest.json").write_bytes(b"{}")
+    with pytest.raises(ValueError, match="exact active"):
+        plan(profile, {}, installed=True)

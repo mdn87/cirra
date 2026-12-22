@@ -12,6 +12,7 @@ import io
 import json
 import os
 import platform
+import plistlib
 import re
 import signal
 import subprocess
@@ -165,6 +166,42 @@ print(json.dumps({str(k):base64.b64encode(v).decode() for k,v in updates.items()
     return files
 
 
+def mac_runtime_manifests(p, files, *, installed):
+    """Keep the seven-ID native grant check intact. Run only its exact active subset."""
+    ids = set()
+    for role in ("worker", "webhook", "witness"):
+        original = p.wrapper.parent / f"cirra-{role}.manifest.json"
+        if original.is_symlink() or not original.is_file():
+            raise ValueError("missing Mac grant manifest")
+        grant = json.loads(original.read_bytes())
+        if grant["consumer"]["host"] != "intelmac" or grant["consumer"]["project"] != "cirra":
+            raise ValueError("unexpected Mac grant consumer")
+        ids.update(row["secret_id"] for row in grant["secrets"])
+        if role == "witness":
+            continue
+        runtime = original.with_name(f"cirra-{role}.runtime.manifest.json")
+        unit = p.units / f"foo.newman.cirra-ha-{role}.plist"
+        raw = files.get(unit, unit.read_bytes())
+        env = plistlib.loads(raw)["EnvironmentVariables"]
+        if (
+            Path(env["GLAS_PYTHON"]) != p.wrapper.parent / "glas-noninteractive"
+            or Path(env["GLAS_MANIFEST"]) != (runtime if installed else original)
+            or runtime.is_symlink()
+        ):
+            raise ValueError("unrecognized Mac launch agent binding")
+        projected = runtime.read_bytes() if installed else files.pop(original)
+        grant["secrets"] = [row for row in grant["secrets"] if "GITLAB" not in row["env"]]
+        if not grant["secrets"] or json.loads(projected) != grant:
+            raise ValueError("runtime bindings must match the exact active Mac grant subset")
+        if not installed:
+            if runtime.exists() or raw.count(str(original).encode()) != 1:
+                raise ValueError("ambiguous Mac role manifest replacement")
+            files[runtime] = projected
+            files[unit] = raw.replace(str(original).encode(), str(runtime).encode())
+    if len(ids) != 7:
+        raise ValueError("unexpected native Cirra grant set")
+
+
 def retirement_plan(p, release, *, paused, installed=False):
     """Use the installed parser for the legacy identity, never the candidate's routes."""
     identity = None
@@ -221,6 +258,8 @@ print(json.dumps([proof,{str(k):base64.b64encode(v).decode() for k,v in updates.
         )
     )
     files.update({Path(k): base64.b64decode(v) for k, v in changes.items()})
+    if p.mac:
+        mac_runtime_manifests(p, files, installed=installed)
     fingerprint = hashlib.sha256()
     for path, data in sorted(files.items()):
         if path.is_symlink():
