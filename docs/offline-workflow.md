@@ -3,7 +3,7 @@
 Milestone 1 provides `cirra review --fixture ... --config ...` and `cirra show`.
 It exercises the provider coordination contracts before any live provider or
 billable reviewer is connected. It does not publish, run changed code, load
-`.env`, or use GitHub/GitLab tokens. The files in `examples/` contain invented
+`.env`, or use provider tokens. The files in `examples/` contain invented
 identities and recorded synthetic inputs, not live API captures.
 
 ## Inputs and authority
@@ -128,10 +128,7 @@ the artifact alone is not a trusted provenance mechanism against a malicious
 workflow or code running in that job.
 
 The [session handoff](session-workflow.md) and [GitHub collector](github-workflow.md)
-now supply the first milestone 2 integrations. Public collection needs no token;
-authenticated reads use an explicitly selected reader credential. Trusted checkout
-provenance, reviewer evaluation, and controlled live acceptance remain unfinished.
-Session usage/cost remain unknown until a dispatcher can measure them. Direct
-model API integration is optional. Publisher permissions remain separate and
-come later, followed by GitLab portability. Local `.env` files are ignored by
-Git; these workflows never read them.
+cover the corresponding live workflows. Public GitHub collection can run without
+a token. Authenticated reads use an explicitly selected reader credential.
+GitLab is deprecated. Historical normalized snapshots remain valid offline.
+Local `.env` files are ignored by Git; these workflows never read them.

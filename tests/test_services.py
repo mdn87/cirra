@@ -202,49 +202,23 @@ def test_metadata_only_edits_do_not_spend_admission(route, tmp_path):
     assert accept(route, raw, headers, SECRET, queue)["state"] == "accepted"
 
 
-def gitlab_delivery(identity, **attributes):
-    raw = canonical(
-        {
-            "project": {"id": 42, "path_with_namespace": "example/repo"},
-            "object_attributes": {
-                "iid": 1,
-                "action": "update",
-                "source_project_id": 42,
-                "target_project_id": 42,
-                **attributes,
-            },
-            "changes": {},
-        }
-    ).encode()
-    return raw, {
-        "X-Gitlab-Event": "Merge Request Hook",
-        "X-Gitlab-Event-UUID": identity,
-        "X-Gitlab-Token": SECRET,
-    }
-
-
-def test_gitlab_fork_and_metadata_only_merge_requests_are_ignored(route, tmp_path):
-    gitlab = SimpleNamespace(
-        **{
-            **vars(route),
-            "provider": "gitlab",
-            "instance": "https://gitlab.com",
-            "policy": replace(
-                route.policy,
-                repositories=(
-                    {"provider": "gitlab", "instance": "https://gitlab.com", "repository_id": "42"},
-                ),
-            ),
-        }
-    )
-    queue = Queue(tmp_path)
-    raw, headers = gitlab_delivery("g1", action="open", source_project_id=99)
-    assert accept(gitlab, raw, headers, SECRET, queue)["reason"] == "untrusted author"
-    raw, headers = gitlab_delivery("g2", title="new title")
-    assert accept(gitlab, raw, headers, SECRET, queue)["reason"] == "metadata-only edit"
-    assert not queue.pending()
-    raw, headers = gitlab_delivery("g3", oldrev="0" * 40)
-    assert accept(gitlab, raw, headers, SECRET, queue)["state"] == "accepted"
+def test_removed_webhook_route_returns_404_and_github_still_accepts(route, tmp_path):
+    server, thread = serve(route, tmp_path)
+    try:
+        raw, headers = delivery()
+        for path, status in [("/hooks/cirra-gitlab", 404), ("/hooks/test", 202)]:
+            client = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                client.request("POST", path, raw, headers)
+                response = client.getresponse()
+                assert response.status == status
+                response.read()
+            finally:
+                client.close()
+        assert len(server.queue.pending()) == 1
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
 
 
 def test_http_receiver_acknowledges_without_calling_provider_and_rejects_duplicate_headers(
@@ -461,11 +435,10 @@ def test_worker_errors_do_not_busy_loop_or_retry_forever(route, tmp_path):
     assert not queue.pending()
 
 
-@pytest.mark.parametrize("provider", ["github", "gitlab"])
-def test_service_configuration_is_explicit_and_pins_policy(tmp_path, policy_data, provider):
+def test_service_configuration_is_explicit_and_pins_policy(tmp_path, policy_data):
     policy_data["reviewer"] = {"kind": "claude", "endpoint": "cli://claude", "model": "test"}
     policy_data["repositories"] = [
-        {"provider": provider, "instance": f"https://{provider}.com", "repository_id": "42"}
+        {"provider": "github", "instance": "https://github.com", "repository_id": "42"}
     ]
     (tmp_path / "policy.yaml").write_text(yaml.safe_dump(policy_data))
     data = {
@@ -473,7 +446,7 @@ def test_service_configuration_is_explicit_and_pins_policy(tmp_path, policy_data
         "routes": [
             {
                 "name": "test",
-                "provider": provider,
+                "provider": "github",
                 "repository": "example/repo",
                 "repository_id": "42",
                 "policy": "policy.yaml",
@@ -484,29 +457,20 @@ def test_service_configuration_is_explicit_and_pins_policy(tmp_path, policy_data
             }
         ],
     }
-    if provider == "gitlab":
-        data["routes"][0]["publisher"] = {
-            "principal_id": 7,
-            "token_env": "PUBLISHER_TOKEN",
-            "permission_receipt": "permissions.json",
-        }
     path = tmp_path / "service.yaml"
     path.write_text(yaml.safe_dump(data))
     route = load_service(path).routes["test"]
     assert route.policy.path == str(tmp_path / "policy.yaml")
-    if provider == "github":
-        assert route.publisher["private_key_env"] == "APP_PEM"
-        env_config = copy.deepcopy(data)
-        env_config["routes"][0]["publisher"]["private_key_file"] = "app.pem"
-        path.write_text(yaml.safe_dump(env_config))
-        with pytest.raises(CirraError, match="unknown keys"):
-            load_service(path)
-        del env_config["routes"][0]["publisher"]["private_key_env"]
-        path.write_text(yaml.safe_dump(env_config))
-        with pytest.raises(CirraError, match="private_key_file to private_key_env"):
-            load_service(path)
-    else:
-        assert route.publisher["permission_receipt"] == str(tmp_path / "permissions.json")
+    assert route.publisher["private_key_env"] == "APP_PEM"
+    env_config = copy.deepcopy(data)
+    env_config["routes"][0]["publisher"]["private_key_file"] = "app.pem"
+    path.write_text(yaml.safe_dump(env_config))
+    with pytest.raises(CirraError, match="unknown keys"):
+        load_service(path)
+    del env_config["routes"][0]["publisher"]["private_key_env"]
+    path.write_text(yaml.safe_dump(env_config))
+    with pytest.raises(CirraError, match="private_key_file to private_key_env"):
+        load_service(path)
     assert route.observer == tmp_path / "observer.yaml"
     invalid = copy.deepcopy(data)
     invalid["routes"][0]["repository_id"] = "99"
@@ -623,147 +587,106 @@ def test_daily_admission_limit_survives_restart_without_losing_queued_work(route
     assert len(queue.pending()) == 1 and queue.usage()["attempts"] == 1
 
 
-def test_gitlab_worker_observes_reviews_and_updates_one_note_with_separate_credentials(
-    inputs, fixture_data, policy_data, tmp_path, monkeypatch
+def test_retired_worker_job_is_refused_before_reading_credentials(tmp_path):
+    def unexpected(*args):
+        pytest.fail("a retired job reached the reader or collector")
+
+    processor = Processor(tmp_path, unexpected, unexpected)
+    with pytest.raises(CirraError, match="GitLab is deprecated"):
+        processor.process(SimpleNamespace(provider="gitlab"), {"change": 7})
+
+
+def test_sync_actually_reads_github_on_both_sides_of_retired_reader_cooldown(
+    tmp_path, capsys, monkeypatch
 ):
-    from cirra import provenance
-    from cirra.coordinator import review as real_review
-    from cirra.observer import load_observer
-    from cirra.store import Store
-    from cirra.worker import Processor
+    from pathlib import Path
 
-    key, reader, publisher_token = "independent-witness-key-32-characters", "reader", "publisher"
-    observer_file = tmp_path / "observer.yaml"
-    observer_file.write_text(
-        yaml.safe_dump(
-            {
-                "version": 1,
-                "image": "sha256:" + "1" * 64,
-                "commands": [["python", "test.py"]],
-            }
-        )
+    from cirra.cli import main
+    from cirra.domain import ProviderAccessDenied
+
+    config_path = Path(__file__).resolve().parents[1] / "examples/service.yaml"
+    state = tmp_path / "service"
+    queue = Queue(state)
+    retired = SimpleNamespace(
+        name="cirra-gitlab", provider="gitlab", instance="https://gitlab.com", reader_env="RETIRED"
     )
-    definition = load_observer(observer_file)["definition_digest"]
-    fixture_data["change"].update(
-        provider="gitlab", instance="https://gitlab.com", repository_id="42"
+    until = queue.defer_reader(retired, ProviderAccessDenied("HTTP 401"))
+    reads = []
+
+    class GitHub:
+        def __init__(self, repository, token=None):
+            assert repository == "mdn87/cirra" and token is None
+
+        def get(self, path="", params=None):
+            reads.append((path, params))
+            if not path:
+                return {"id": 1420239911}, False
+            assert path == "pulls" and params["state"] == "open"
+            return [], False
+
+    monkeypatch.setattr("cirra.reconcile.GitHubClient", GitHub)
+    for now in (until - 1, until + 1):
+        monkeypatch.setattr(time, "time", lambda now=now: now)
+        assert main(["sync", "--service-config", str(config_path), "--state-dir", str(state)]) == 0
+        assert json.loads(capsys.readouterr().out) == [{"route": "cirra-github", "jobs": []}]
+    assert [path for path, _ in reads] == ["", "pulls", "", "pulls"]
+    assert queue.cooldown(queue.reader_key(retired)) == until
+
+
+def test_mixed_service_refuses_activation_before_loading_retired_policy(tmp_path, capsys):
+    from pathlib import Path
+
+    from cirra.cli import main
+
+    config_path = Path(__file__).resolve().parents[1] / "examples/service.yaml"
+    config = yaml.safe_load(config_path.read_text())
+    github = config["routes"][0]
+    github["policy"] = str(config_path.parent / github["policy"])
+    retired = dict(
+        github, name="cirra-gitlab", provider="gitlab", policy="absent-retired-policy.yaml"
     )
-    fixture_data["collection"] = {
-        "source": "gitlab_rest",
-        "repository": "example/repo",
-        "observed_at": "2026-10-16T00:00:00Z",
-        "check_errors": [],
-    }
-    fixture_data["checks"] = []
+    config["routes"].append(retired)
+    path = tmp_path / "service.yaml"
+    path.write_text(yaml.safe_dump(config))
+    state = tmp_path / "service"
+    assert main(["worker", "--once", "--service-config", str(path), "--state-dir", str(state)]) == 2
+    assert "GitLab is deprecated" in capsys.readouterr().err
+    assert not state.exists()
+
+
+@pytest.mark.parametrize("command", ["collect", "review", "ingest-event"])
+def test_retired_provider_is_rejected_by_the_cli(command, capsys):
+    from cirra.cli import main
+
+    with pytest.raises(SystemExit) as exc:
+        main([command, "--provider", "gitlab", "--config", "absent-policy.yaml"])
+    assert exc.value.code == 2 and "invalid choice: 'gitlab'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("tier", ["pr", "full", "release"])
+def test_operator_cannot_queue_new_audits_for_retired_policy(tmp_path, policy_data, tier, capsys):
+    from cirra.cli import main
+
     policy_data["repositories"] = [
-        {
-            "provider": "gitlab",
-            "instance": "https://gitlab.com",
-            "repository_id": "42",
-        }
+        {"provider": "gitlab", "instance": "https://gitlab.com", "repository_id": "42"}
     ]
-    policy_data["ci"]["expected"] = [
-        {
-            "kind": "observer_run",
-            "source_id": "cirra/docker",
-            "name": "cirra/isolated-tests",
-            "definition_digest": definition,
-        }
-    ]
-    _, policy = inputs(data=fixture_data, policy=policy_data)
-    permission = tmp_path / "publisher-permissions.json"
-    permission.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "instance": "https://gitlab.com",
-                "repository_id": "42",
-                "principal_id": "7",
-                "token_sha256": hashlib.sha256(publisher_token.encode()).hexdigest(),
-                "checked_at": "2026-10-16T00:00:00Z",
-                "evidence": "Operator test scope receipt",
-                "note_read_create_update": True,
-                "no_merge_or_repository_write": True,
-            }
-        )
-    )
-    route = SimpleNamespace(
-        provider="gitlab",
-        name="gitlab",
-        repository="example/repo",
-        repository_id="42",
-        policy=policy,
-        reader_env="READER",
-        observer=observer_file,
-        witness_env="WITNESS",
-        publisher={
-            "principal_id": 7,
-            "token_env": "PUBLISHER",
-            "permission_receipt": str(permission),
-        },
-    )
-    executions, calls, writes = [], [], []
-
-    def source(repository, change, head, directory, token, *, provider):
-        assert token == reader and provider == "gitlab"
-        directory.mkdir()
-        path = directory / "source.tar"
-        path.write_bytes(b"verified source")
-        return path, []
-
-    class Executor:
-        def run(self, policy, archive, directory, name):
-            executions.append(name)
-            return {"container_id": "a" * 64, "exit_code": 0}
-
-    class Reviewer:
-        def review(self, packet):
-            calls.append(packet)
-            return '{"findings":[],"notes":[]}'
-
-    class Publisher:
-        principal_id = "7"
-        items = []
-
-        def __init__(self, client, principal):
-            assert client.http.headers["PRIVATE-TOKEN"] == publisher_token and principal == 7
-
-        def find(self, report, slot):
-            return self.items
-
-        def write(self, report, metadata, identifier):
-            assert report["status"] == "complete" and report["ci"]["outcome"] == "verified"
-            writes.append(identifier)
-            self.items[:] = [
-                {
-                    "id": "100",
-                    "metadata": metadata,
-                    "body_digest": digest(summary_text(report, metadata)),
-                }
+    path = tmp_path / "historical-policy.yaml"
+    path.write_text(yaml.safe_dump(policy_data))
+    state = tmp_path / "state"
+    assert (
+        main(
+            [
+                "request-audit",
+                "--config",
+                str(path),
+                "--tier",
+                tier,
+                "--head",
+                "a" * 40,
+                "--state-dir",
+                str(state),
             ]
-            return self.items[0]
-
-    def capture(provider, repository, change, config, *, token, witness=None, witness_key=None):
-        assert provider == "gitlab" and token == reader
-        data = copy.deepcopy(fixture_data)
-        return provenance.apply(data, witness, witness_key) if witness else data
-
-    monkeypatch.setattr("cirra.worker.is_open", lambda *_: True)
-    monkeypatch.setattr("cirra.worker.GitLabPublisher", Publisher)
-    monkeypatch.setattr("cirra.observer.export_source", source)
-    monkeypatch.setattr("cirra.observer.DockerExecutor", Executor)
-    monkeypatch.setattr(
-        "cirra.worker.review", lambda p, c, s: real_review(p, c, s, reviewer=Reviewer())
+        )
+        == 2
     )
-    credential = {"READER": reader, "PUBLISHER": publisher_token, "WITNESS": key}.__getitem__
-    processor = Processor(tmp_path / "service", credential, capture)
-    monkeypatch.setattr(
-        processor, "app_token", lambda _: pytest.fail("GitLab must not mint an App token")
-    )
-    first = processor(route, {"change": 1})
-    second = processor(route, {"change": 1})
-    assert first["state"] == second["state"] == "done"
-    assert first["run_id"] == second["run_id"]
-    assert len(calls) == len(executions) == 1 and writes == [None, "100"]
-    assert publisher_token not in canonical(calls) and key not in canonical(calls)
-    report = Store(tmp_path / "service").latest_report(first["run_id"])
-    assert report["ci"]["expected"][0]["evidence"]["kind"] == "observer_run"
+    assert "GitLab is deprecated" in capsys.readouterr().err and not state.exists()

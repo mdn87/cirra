@@ -17,8 +17,7 @@ architecture, research candidates, and initial milestones from the founding
 conversation.
 
 The [coordination layer implementation plan](docs/plans/2026-10-15-coordination-layer-plan.md)
-turns that direction into staged work: a GitHub review-and-report prototype,
-followed by a GitLab portability proof and further provider integrations.
+records the original stages, including the historical GitLab portability proof.
 
 The [production audit tiers plan](docs/plans/2026-10-16-production-audit-tiers-plan.md)
 selects, queues and gates `pr`, `release` and `full` production audits from the
@@ -88,10 +87,11 @@ uses a synthetic diff and CI evidence, even when an actual agent reviews it.
 ## Current scope
 
 Cirra supports offline reviews, manual session handoffs, automatic tool-free
-Claude subscription reviews, and GitHub/GitLab/Forgejo capture. Explicit
-GitHub check and GitLab note publishing preserve intents, recovery receipts,
-and stale-review protection. Authenticated webhook intake refreshes native
-state; release requests dispatch existing GitHub workflows.
+Claude subscription reviews, and GitHub and Forgejo capture. GitHub check
+publication retains intents and recovery receipts and checks for stale reviews.
+GitHub webhooks refresh current pull requests. Release requests dispatch
+existing GitHub workflows. GitLab is deprecated. Saved GitLab reports, captures
+and signed receipts remain readable offline.
 
 The [automation guide](docs/automation-workflow.md) covers commands, credentials,
 checkout witnesses and recovery. The [frozen evaluation](eval/README.md) records
@@ -101,23 +101,16 @@ findings in each. The fake reviewer is only a deterministic test aid.
 The [service guide](docs/service-workflow.md) describes the authenticated HTTP
 receiver, durable background worker, and independent Docker checkout observer.
 It includes explicit configuration, Linux service units, credential separation,
-and the HTTPS webhook setup for reviews triggered by an open pull or merge request.
-The isolated observer supports both GitHub and GitLab; GitLab test receipts stay
-separate from native pipelines and are summarized in the maintained MR note.
-Backup CI can run without the reviewer, recover missed PR/MR events by polling,
+and the HTTPS webhook setup for GitHub pull requests. Backup CI can run without
+the reviewer, recover missed pull requests by polling,
 and accept manual `enqueue`, `sync`, and `requeue` commands. Signed test results
 are retained before publication. See the service guide for the coverage limits
 and the settings that enable this independently of GitHub Actions.
 
 GitHub App publishing, recovery and revision-change handling have been exercised
-on [PR #5](https://github.com/mdn87/cirra/pull/5). GitLab sandbox MR !1 demonstrated
-automatic review, one maintained advisory note across head changes, and unchanged
-native pipeline and merge requirements during publication. Its native pipelines
-passed and the sandbox setup is merged.
-GitLab [MR !2](https://gitlab.com/mdn87/cirra-sandbox/-/merge_requests/2) also
-completed the live webhook/worker flow with isolated tests, verified checkout
-evidence, successful review, and one maintained note. Repeat processing reused
-the execution and review; the MR is merged and its main pipeline passed.
+on [PR #5](https://github.com/mdn87/cirra/pull/5). The [historical GitLab
+acceptance results](docs/automation-workflow.md#gitlab) preserve the earlier
+sandbox observations.
 Hosted CI remains association-only until an independent checkout observer
 provides trusted receipts. For PR #45, the Cirra GitHub App dispatched the
 evidence workflow and Cirra matched its successful run to the reviewed commit.

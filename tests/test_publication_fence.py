@@ -1,6 +1,5 @@
 import copy
 import re
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +12,6 @@ from cirra.observer import ObserverCheck, publish_observation
 from cirra.publication_fence import PublicationFence, require_send
 from cirra.publish import (
     GitHubPublisher,
-    GitLabPublisher,
     coordinated_content_digest,
     matches_coordinated_content,
     publish,
@@ -181,14 +179,6 @@ class Provider:
         self.item.update(copy.deepcopy(body))
         return self.response(), False
 
-    def get(self, path, params=None):
-        return self.visible(), False
-
-    def note(self, change, body, identifier=None):
-        self.writes.append("PUT" if identifier else "POST")
-        self.item = {"id": 11, "author": {"id": 42}, "system": False, "body": body}
-        return self.response()
-
 
 def test_delayed_ack_cannot_reopen_a_new_generation_or_issue_a_second_send():
     cluster = Cluster()
@@ -252,24 +242,16 @@ def test_enrolled_state_rejects_direct_advisory_publication_without_an_owner(
         publish(Store(tmp_path), None, "run", None, None)
 
 
-@pytest.mark.parametrize("provider_name", ["github", "gitlab"])
 def test_advisory_recovery_uses_exact_native_body_across_private_state_roots(
-    inputs, fixture_data, tmp_path, provider_name
+    inputs, fixture_data, tmp_path
 ):
     provider, config = captured(inputs, fixture_data)
-    provider.snapshot = replace(
-        provider.snapshot, provider=provider_name, instance=f"https://{provider_name}.com"
-    )
     primary, standby = Store(tmp_path / "primary"), Store(tmp_path / "standby")
     report, _ = review(provider, config, primary)
     with primary.connection() as source, standby.connection() as destination:
         source.backup(destination)
     api = Provider()
-    writer = (
-        GitHubPublisher("example/repo", 42, "fixture", http=api)
-        if provider_name == "github"
-        else GitLabPublisher(api, 42)
-    )
+    writer = GitHubPublisher("example/repo", 42, "fixture", http=api)
     cluster = Cluster()
     with bind_owner(cluster.elect()):
         with pytest.raises(CirraError, match="supported native"):
@@ -291,10 +273,7 @@ def test_advisory_recovery_uses_exact_native_body_across_private_state_roots(
             publish(standby, config, report["run_id"], lambda: provider, writer)
         api.hidden = False
         exact = copy.deepcopy(api.item)
-        if provider_name == "github":
-            api.item["output"]["summary"] += " altered"
-        else:
-            api.item["body"] += " altered"
+        api.item["output"]["summary"] += " altered"
         with pytest.raises(RemoteUncertain, match="differs"):
             publish(standby, config, report["run_id"], lambda: provider, writer)
         api.item = exact

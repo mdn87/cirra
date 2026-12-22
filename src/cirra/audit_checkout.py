@@ -12,22 +12,16 @@ import re
 import uuid
 from pathlib import Path, PurePosixPath
 
-from cirra.domain import CirraError, digest, sha
+from cirra.domain import CirraError, digest, require_github, sha
 from cirra.observer_process import control_environment, run_control
 from cirra.publication_fence import require_state_owner
 from cirra.publish import sync_directory
 from cirra.quorum import current_owner
 
-ORIGINS = {
-    "github": ("https://github.com", "x-access-token"),
-    "gitlab": ("https://gitlab.com", "oauth2"),
-}
-
 
 def change_ref(provider, change):
-    return (
-        f"refs/pull/{change}/head" if provider == "github" else f"refs/merge-requests/{change}/head"
-    )
+    require_github(provider)
+    return f"refs/pull/{change}/head"
 
 
 def _environment(cache, url, username, token, protocols):
@@ -88,13 +82,11 @@ def prepare_checkout(
     sha(head)
     if base is not None:
         sha(base)
-    origin, username = ORIGINS.get(provider, (None, None))
+    require_github(provider)
     if url is None:
-        if origin is None:
-            raise CirraError("audit checkouts support GitHub and GitLab routes")
-        url = f"{origin}/{repository}.git"
+        url = f"https://github.com/{repository}.git"
     cache = Path(state_dir).resolve() / "audit-repos" / digest([provider, repository]) / "git"
-    env = _environment(cache, url, username or "", token, protocols)
+    env = _environment(cache, url, "x-access-token", token, protocols)
     if not (cache / "HEAD").exists():
         cache.mkdir(parents=True, exist_ok=True)
         run_control(["git", "init", "--bare", "--template="], cache, env=env)

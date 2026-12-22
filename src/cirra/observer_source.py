@@ -1,4 +1,4 @@
-"""Fetch an exact PR/MR revision into a fresh bare repository and export its blobs.
+"""Fetch an exact pull request or branch revision into a fresh bare repository and export its blobs.
 
 No worktree, hooks, filters, LFS, attributes, submodules, or repository-supplied
 programs run on the observer host. The only export is a bounded regular-file tar.
@@ -10,9 +10,8 @@ import os
 import tarfile
 from pathlib import Path
 
-from cirra.domain import CirraError, number, path_name, sha
+from cirra.domain import CirraError, number, path_name, require_github, sha
 from cirra.github import repository_name
-from cirra.gitlab import project_name
 from cirra.observer_process import control_environment, run_control
 from cirra.service_config import branch_name
 
@@ -22,17 +21,12 @@ MAX_SOURCE = 64 * 1024 * 1024
 def export_source(
     repository, change, expected_sha, directory, token=None, *, provider="github", branch=None
 ):
-    if provider == "github":
-        repository_name(repository)
-        origin, username, ref = "https://github.com", "x-access-token", "pull"
-    elif provider == "gitlab":
-        project_name(repository)
-        origin, username, ref = "https://gitlab.com", "oauth2", "merge-requests"
-    else:
-        raise CirraError("independent checkout requires GitHub or GitLab")
+    require_github(provider)
+    repository_name(repository)
+    origin, username = "https://github.com", "x-access-token"
     if branch is None:
         number(change, "change number", 1, 2**31 - 1, integral=True)
-        source_ref = f"refs/{ref}/{change}/head"
+        source_ref = f"refs/pull/{change}/head"
     else:
         source_ref = "refs/heads/" + branch_name(branch)
     sha(expected_sha)

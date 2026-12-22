@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- GitLab is deprecated. Live collection, merge-request webhooks, polling,
+  isolated tests and advisory-note publication have been retired. Existing
+  GitLab reports, snapshots and signed execution receipts remain readable.
+- Existing installations with a GitLab route fail configuration validation
+  before activation. Enrolled installations need a coordinated route-set
+  change on both origins. [HA deployment](docs/ha-deployment.md#retiring-a-gitlab-route)
+
 ## 1.0.0 — 2026-12-05
 
 Cirra coordinates Git-provider evidence, isolated checkout tests, advisory

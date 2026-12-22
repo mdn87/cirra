@@ -4,6 +4,13 @@ Matt answered the protected release review on November 28, 2026 at 16:05 UTC.
 These decisions authorize the work below; they do not certify an unfinished
 candidate or substitute for its tests and audits.
 
+## Provider scope after v1.0.0
+
+GitHub is the production provider. Forgejo supports explicitly configured
+collection. GitLab is deprecated after v1.0.0. Its old sandbox runs remain
+release evidence. For an enrolled two-origin installation, follow the
+[route retirement guidance](ha-deployment.md#retiring-a-gitlab-route).
+
 ## License and publication
 
 The operator approved the proposed MIT license, including the copied Lugos

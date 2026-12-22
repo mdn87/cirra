@@ -13,7 +13,7 @@ import uuid
 from dataclasses import asdict
 from pathlib import Path
 
-from cirra.domain import CirraError, canonical, digest, sha
+from cirra.domain import CirraError, canonical, digest, require_live_provider, sha
 from cirra.reviewer import unique_object
 from cirra.vendor.production_audit.scripts import validate_report
 
@@ -161,6 +161,7 @@ def select_repository(config, repository_id=None):
     ]
     if len(matches) != 1:
         raise CirraError("select exactly one allowlisted repository with --repository-id")
+    require_live_provider(matches[0]["provider"])
     return dict(matches[0])
 
 

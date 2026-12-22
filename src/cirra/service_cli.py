@@ -27,9 +27,9 @@ def register(commands):
         ),
         ("serve-webhooks", "accept authenticated events on loopback HTTP"),
         ("worker", "process durable review jobs until stopped"),
-        ("enqueue", "queue current PR/MR CI and optional review without a webhook"),
+        ("enqueue", "queue current pull request CI and optional review without a webhook"),
         ("requeue", "recover an inspected terminal job, retaining its prior record"),
-        ("sync", "find missed open PR/MR revisions using provider reads"),
+        ("sync", "find missed open pull request revisions using provider reads"),
         ("recover-webhooks", "recover signed GitHub deliveries into this host's queue"),
     ):
         parser = commands.add_parser(name, help=help_text)

@@ -9,18 +9,16 @@ import sys
 from functools import partial
 from pathlib import Path
 
-from cirra import __version__, audit_cli, extensions, gitlab, provenance, service_cli
+from cirra import __version__, audit_cli, extensions, provenance, service_cli
 from cirra.config import load_config
 from cirra.coordinator import review
-from cirra.domain import CirraError
+from cirra.domain import CirraError, require_github
 from cirra.fixture import FixtureProvider
 from cirra.github import GitHubClient, collect, export_capture
 from cirra.publish import (
     GitHubPublisher,
-    GitLabPublisher,
     github_app_token,
     publish,
-    verify_gitlab_permission_receipt,
 )
 from cirra.report import export_report, render_markdown
 from cirra.session import export_packet, import_response, prepare
@@ -64,30 +62,22 @@ def capture_change(
             strict_ci_reads=strict_ci_reads,
             reviewed_target=reviewed_target,
         )
-    elif provider == "gitlab":
-        client = gitlab.GitLabClient(repository, token=token, timeout=timeout)
-        data = gitlab.collect(
-            repository,
-            change,
-            config,
-            client=client,
-            max_pages=max_pages,
-            strict_ci_reads=strict_ci_reads,
-        )
-    else:
+    elif provider == "forgejo":
         from cirra import forgejo
 
         client = forgejo.ForgejoClient(instance, repository, token=token, timeout=timeout)
         data = forgejo.collect(repository, change, config, client=client, max_pages=max_pages)
+    else:
+        raise CirraError("live collection supports GitHub and Forgejo")
     if bool(witness) != bool(witness_key):
         raise CirraError("checkout witness receipt and key must be selected together")
     return provenance.apply(data, witness, witness_key) if witness else data
 
 
 def collector_options(command):
-    command.add_argument("--provider", choices=("github", "gitlab", "forgejo"))
-    command.add_argument("--repo", help="provider owner/repository or namespace/project")
-    command.add_argument("--change", type=int, help="pull or merge request number")
+    command.add_argument("--provider", choices=("github", "forgejo"))
+    command.add_argument("--repo", help="provider owner/repository")
+    command.add_argument("--change", type=int, help="pull request number")
     command.add_argument("--instance", help="explicit Forgejo HTTPS origin")
     command.add_argument("--token-env", help="explicit reader credential environment variable")
     command.add_argument("--timeout", type=float, default=60)
@@ -153,15 +143,9 @@ def main(argv=None):
     publication.add_argument("--config", type=Path, required=True)
     publication.add_argument("--state-dir", type=Path, default=Path(".cirra"))
     publication.add_argument("--reader-token-env")
-    publication.add_argument("--publisher-token-env")
-    publication.add_argument(
-        "--publisher-id", type=int, required=True, help="GitHub App ID or GitLab user ID"
-    )
+    publication.add_argument("--publisher-id", type=int, required=True, help="GitHub App ID")
     publication.add_argument("--installation-id", type=int, help="GitHub App installation ID")
     publication.add_argument("--app-key-env", help="GitHub App PEM signing key variable")
-    publication.add_argument(
-        "--permission-receipt", type=Path, help="GitLab operator-verified scope receipt"
-    )
     publication.add_argument("--reconcile", action="store_true")
     publication.add_argument("--retry-uncertain", action="store_true")
     publication.add_argument("--canonical-id")
@@ -234,38 +218,23 @@ def main(argv=None):
             config, store = load_config(args.config), Store(args.state_dir)
             saved = store.latest_report(args.run)
             snap = saved["snapshot"]
+            require_github(snap["provider"])
             if not saved.get("collection"):
                 raise CirraError("native publication requires a captured provider change")
             repo = saved["collection"]["repository"]
             reader = token_from(args.reader_token_env)
-            if snap["provider"] == "github":
-                if not args.app_key_env or not args.installation_id:
-                    raise CirraError(
-                        "GitHub publication needs --app-key-env and --installation-id "
-                        "for a Checks-only installation token"
-                    )
-                token = github_app_token(
-                    args.publisher_id,
-                    args.installation_id,
-                    token_from(args.app_key_env),
-                    snap["repository_id"],
+            if not args.app_key_env or not args.installation_id:
+                raise CirraError(
+                    "GitHub publication needs --app-key-env and --installation-id "
+                    "for a Checks-only installation token"
                 )
-                publisher = GitHubPublisher(repo, args.publisher_id, token)
-            elif snap["provider"] == "gitlab":
-                token = token_from(args.publisher_token_env)
-                if not token or token == reader or not args.permission_receipt:
-                    raise CirraError(
-                        "GitLab publication needs a separate publisher credential "
-                        "and --permission-receipt"
-                    )
-                verify_gitlab_permission_receipt(
-                    args.permission_receipt, token, snap["repository_id"], args.publisher_id
-                )
-                publisher = GitLabPublisher(
-                    gitlab.GitLabClient(repo, token=token), args.publisher_id
-                )
-            else:
-                raise CirraError("Forgejo publication is not an enabled capability")
+            token = github_app_token(
+                args.publisher_id,
+                args.installation_id,
+                token_from(args.app_key_env),
+                snap["repository_id"],
+            )
+            publisher = GitHubPublisher(repo, args.publisher_id, token)
 
             def refresh():
                 data = capture_change(

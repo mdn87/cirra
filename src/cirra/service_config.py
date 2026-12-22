@@ -8,7 +8,7 @@ from pathlib import Path
 import yaml
 
 from cirra.config import UniqueLoader, load_config
-from cirra.domain import CirraError, digest, fields, number, string
+from cirra.domain import CirraError, digest, fields, number, require_github, string
 from cirra.github import repository_name
 from cirra.quorum import QuorumConfig
 
@@ -68,7 +68,8 @@ class Route:
 
     @property
     def instance(self):
-        return {"github": "https://github.com", "gitlab": "https://gitlab.com"}[self.provider]
+        require_github(self.provider)
+        return "https://github.com"
 
 
 @dataclass(frozen=True)
@@ -177,13 +178,9 @@ def load_service(path):
         if not re.fullmatch(r"[a-z][a-z0-9-]*", name) or name in routes:
             raise CirraError("route names must be unique lowercase slugs")
         provider = item["provider"]
-        if provider not in ("github", "gitlab"):
-            raise CirraError("the service supports GitHub and GitLab routes")
+        require_github(provider)
         repository = string(item["repository"], "repository")
-        if provider == "github":
-            repository_name(repository)
-        elif not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+", repository):
-            raise CirraError("GitLab repository must be a namespace/project path")
+        repository_name(repository)
         repository_id = string(item["repository_id"], "repository ID")
         if not re.fullmatch(r"[1-9][0-9]*", repository_id):
             raise CirraError("repository ID must be a positive integer string")
@@ -203,32 +200,22 @@ def load_service(path):
         if not isinstance(item["publisher"], dict):
             raise CirraError("publisher configuration must be an object")
         publisher = dict(item["publisher"])
-        if provider == "github":
-            if "private_key_file" in publisher and "private_key_env" not in publisher:
-                raise CirraError(
-                    "Migrate the GitHub publisher's private_key_file to private_key_env. "
-                    "Map the existing App key in the worker's GLAS manifest before deployment."
-                )
-            fields(
-                publisher,
-                ["app_id", "installation_id"],
-                ["private_key_env"],
-                label="publisher",
+        if "private_key_file" in publisher and "private_key_env" not in publisher:
+            raise CirraError(
+                "Migrate the GitHub publisher's private_key_file to private_key_env. "
+                "Map the existing App key in the worker's GLAS manifest before deployment."
             )
-            if "private_key_env" not in publisher:
-                raise CirraError("GitHub publisher requires private_key_env from GLAS")
-            for key in ("app_id", "installation_id"):
-                number(publisher[key], key, 1, 2**63 - 1, integral=True)
-            env_name(publisher["private_key_env"])
-        else:
-            fields(
-                publisher, ["principal_id", "token_env", "permission_receipt"], label="publisher"
-            )
-            number(publisher["principal_id"], "publisher ID", 1, 2**63 - 1, integral=True)
-            env_name(publisher["token_env"])
-            publisher["permission_receipt"] = str(
-                local_path(path.parent, publisher["permission_receipt"])
-            )
+        fields(
+            publisher,
+            ["app_id", "installation_id"],
+            ["private_key_env"],
+            label="publisher",
+        )
+        if "private_key_env" not in publisher:
+            raise CirraError("GitHub publisher requires private_key_env from GLAS")
+        for key in ("app_id", "installation_id"):
+            number(publisher[key], key, 1, 2**63 - 1, integral=True)
+        env_name(publisher["private_key_env"])
         observer = local_path(path.parent, item["observer"]) if item.get("observer") else None
         witness_env = env_name(item["witness_key_env"]) if item.get("witness_key_env") else None
         if bool(observer) != bool(witness_env):

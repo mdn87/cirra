@@ -44,7 +44,7 @@ head. That audit is scoped to the change and never replaces the baseline.
 
 | Event | Audits |
 | --- | --- |
-| A pull or merge request is captured by the worker | `pr`, plus a change-scoped `full` when it touches structural paths |
+| The worker captures a GitHub pull request | `pr`, plus a change-scoped `full` when it touches structural paths |
 | A release is planned with `plan-release --config` | `release` for the candidate commit |
 | The worker starts, then hourly | `full` of the default branch when there is no baseline, the skill version or catalog changed, the baseline is `schedule_days` old, or older than `max_age_days` |
 | `cirra request-audit` | the named tier |
@@ -252,7 +252,7 @@ publication separately. No quorum/SQLite cross-system atomicity is claimed.
 ## Publication and gates
 
 A completed `pr` audit publishes one `cirra/audit` check run on the head (GitHub
-only; GitLab is recorded as unsupported). Its conclusion is `failure` when a
+only). Its conclusion is `failure` when a
 finding that is new against the baseline meets `gates.pr`, so a pull request is
 not blamed for the backlog. When `full` is enabled but no baseline exists yet,
 the job waits as `awaiting_baseline` and publishes once the baseline completes,

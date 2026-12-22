@@ -30,6 +30,7 @@ from cirra.domain import (
     ProviderIdentityMismatch,
     ProviderRateLimited,
     digest,
+    require_github,
     sha,
     utc_now,
 )
@@ -237,25 +238,16 @@ def repository_of(route):
 
 def default_branch_head(route, reader):
     """The default branch name and its head commit, read from the provider."""
-    if route.provider == "github":
-        from cirra.github import GitHubClient
+    require_github(route.provider)
+    from cirra.github import GitHubClient
 
-        client = GitHubClient(route.repository, token=reader)
-        repo, _ = client.get()
-        if native_id(record(repo).get("id")) != route.repository_id:
-            raise ProviderIdentityMismatch("audit repository identity changed")
-        branch = record(repo).get("default_branch")
-        item, _ = client.get("branches/" + quote(str(branch), safe=""))
-        return branch, sha(record(record(item).get("commit")).get("sha"))
-    from cirra.gitlab import GitLabClient
-
-    client = GitLabClient(route.repository, token=reader)
-    project, _ = client.get()
-    if native_id(record(project).get("id")) != route.repository_id:
-        raise ProviderIdentityMismatch("audit project identity changed")
-    branch = record(project).get("default_branch")
-    item, _ = client.get("repository/branches/" + quote(str(branch), safe=""))
-    return branch, sha(record(record(item).get("commit")).get("id"))
+    client = GitHubClient(route.repository, token=reader)
+    repo, _ = client.get()
+    if native_id(record(repo).get("id")) != route.repository_id:
+        raise ProviderIdentityMismatch("audit repository identity changed")
+    branch = record(repo).get("default_branch")
+    item, _ = client.get("branches/" + quote(str(branch), safe=""))
+    return branch, sha(record(record(item).get("commit")).get("sha"))
 
 
 def request_audits(

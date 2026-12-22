@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from cirra import events, traffic
-from cirra.domain import CirraError, DeliveryConflict, canonical, utc_now
+from cirra.domain import CirraError, DeliveryConflict, canonical, require_github, utc_now
 from cirra.job_queue import Queue
 from cirra.locking import change_lock
 from cirra.queue_format import activate
@@ -23,49 +23,30 @@ MAX_BODY = 1024 * 1024
 
 
 def accept(route, raw, headers, secret, queue, on_eligible=None):
+    require_github(route.provider)
     _, kind = events.authenticate(route.provider, raw, headers, secret)
-    if kind == "ping" and route.provider == "github":
+    if kind == "ping":
         return {"state": "ignored", "reason": "ping"}
-    if kind != ("pull_request" if route.provider == "github" else "Merge Request Hook"):
+    if kind != "pull_request":
         return {"state": "ignored", "reason": "event type"}
     hint = events.event_hint(route.provider, route.instance, raw, headers, secret, route.policy)
     if hint["repository_id"] != route.repository_id or hint["repository"] != route.repository:
         raise CirraError("webhook repository does not match this configured route")
     payload = json.loads(raw, object_pairs_hook=unique_object)
-    if route.provider == "github":
-        action = payload.get("action")
-        actions = {"opened", "reopened", "synchronize", "ready_for_review", "edited"}
-    else:
-        action = payload["object_attributes"].get("action")
-        actions = {"open", "reopen", "update"}
+    action = payload.get("action")
+    actions = {"opened", "reopened", "synchronize", "ready_for_review", "edited"}
     if action not in actions:
         return {"state": "ignored", "reason": "event action"}
-    if not trusted_author(route.provider, payload):
+    if not events.trusted_change(route.provider, payload["pull_request"]):
         return {"state": "ignored", "reason": "untrusted author"}
-    if metadata_only(route.provider, action, payload):
+    if action == "edited" and "base" not in (payload.get("changes") or {}):
         return {"state": "ignored", "reason": "metadata-only edit"}
     if on_eligible:
         on_eligible()
     return {"state": "accepted", **queue.enqueue(route, hint)}
 
 
-def trusted_author(provider, payload):
-    change = payload["pull_request"] if provider == "github" else payload["object_attributes"]
-    return events.trusted_change(provider, change)
-
-
-def metadata_only(provider, action, payload):
-    """Title, body, or label edits that change neither the head nor the base."""
-    if provider == "github":
-        return action == "edited" and "base" not in (payload.get("changes") or {})
-    return (
-        action == "update"
-        and "oldrev" not in payload["object_attributes"]
-        and "target_branch" not in (payload.get("changes") or {})
-    )
-
-
-DELIVERY_HEADERS = ("X-GitHub-Delivery", "X-Gitlab-Event-UUID", "X-Forgejo-Delivery")
+DELIVERY_HEADERS = ("X-GitHub-Delivery",)
 
 
 def log_line(record):
