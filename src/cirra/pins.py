@@ -13,19 +13,29 @@ import yaml
 
 from cirra.domain import CirraError
 from cirra.observer import NAME, load_observer
-from cirra.service_config import load_service, read_yaml
+from cirra.service_config import load_service, read_yaml, service_document
 
 
-def upgrade_files(service_path):
-    """Prepare an observer-only HA pin update; the deployment transaction writes it.
+def upgrade_files(service_path, *, retirement=None):
+    """Prepare observer pins and an optional retirement for the HA transaction.
 
     Preserve the original policy bytes for admission identity. Execution keeps
     the new definition digest. No quorum keys, counters or credentials change.
     """
     service_path = Path(service_path).resolve()
     document, _ = read_yaml(service_path)
-    config = load_service(service_path)
     files = {}
+    if retirement is not None:
+        old = [r for r in document["routes"] if r["provider"] == "gitlab"]
+        if (
+            len(old) != 1
+            or "retired_gitlab" in document
+            or any(old[0][k] != retirement[k] for k in ("name", "repository_id"))
+        ):
+            raise CirraError("retirement does not match the installed GitLab route")
+        document["routes"].remove(old[0])
+        document["retired_gitlab"] = retirement
+    config = service_document(service_path, document)
     for item in document["routes"]:
         route = config.routes[item["name"]]
         if not route.observer:
@@ -49,7 +59,7 @@ def upgrade_files(service_path):
             files[baseline] = raw
             item["intake_policy"] = baseline.name
         files[policy] = raw.replace(pinned[0].encode(), current.encode())
-    if files:
+    if files or retirement is not None:
         files[service_path] = yaml.safe_dump(document, sort_keys=False).encode()
     return files
 

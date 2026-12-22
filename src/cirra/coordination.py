@@ -55,7 +55,7 @@ def connect(config, directory, credential):
     return SharedInbox(config, quorum, Queue(directory, config.max_jobs), credential)
 
 
-def check_legacy_work(root):
+def check_legacy_work(root, *, keep_github_imports=False):
     """An old process may already have issued a write. Empty quorum slots cannot disprove it."""
     unsafe = {
         "publication": {"uncertain"},
@@ -81,6 +81,13 @@ def check_legacy_work(root):
     ):
         for path in (root / directory).glob("*.json"):
             row = json.loads(path.read_bytes())
+            if (
+                keep_github_imports
+                and directory == "audit-queue"
+                and row.get("state") == "awaiting_import"
+                and row.get("identity", {}).get("repository", {}).get("provider") == "github"
+            ):
+                continue
             if row.get("state") in states:
                 raise CirraError(
                     f"reconcile unfinished {directory} work before enrollment: {path.name}"
@@ -170,6 +177,9 @@ def enroll(config, directory, credential, *, initialize, source=None):
         inbox.check()
         verify_transfer_key(quorum, policy, witness)
         return {"enrolled": policy.node, "namespace": policy.namespace, "daily_usage": usage}
+
+    if initialize and inbox.retired:
+        raise CirraError("retired intake identities require an existing enrollment")
 
     def preflight():
         check_legacy_work(root)

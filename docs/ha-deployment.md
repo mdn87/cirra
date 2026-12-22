@@ -21,12 +21,36 @@ private review, audit and uncertain-publication records before retirement.
 Keep old captures, signed witnesses, receipts and their backups. Record the
 full release SHA, both private configuration revisions and the current owner.
 
-The enrolled inbox binds the complete route set. Removing a route on one or
-both hosts changes that identity. Ordinary releases can update observer pins
-but cannot migrate the enrolled route set. Keep the previous release serving
-until there is an approved coordinated route-set transition. Keep quorum
-verification, daily counters and the original enrollment intact. The release
-sequence below also requires Linux authority and a fresh recoverable backup.
+The inbox binds the complete route set. Use the approved pair transition only
+for the enrolled Cirra pair. It retains the original GitLab name, repository ID
+and intake digest as inert `retired_gitlab` metadata. This preserves the
+existing quorum policy and daily counters. Only the GitHub route can receive
+or execute work. The transaction removes the old runtime bindings from the
+two launchers and their manifests. It leaves stored credentials alone.
+
+First confirm Linux has the current worker lease and private authority under
+the native worker identity. Verify the latest Linux backup, its independent
+restore and its matching Mac recovery cache. Stage the same reviewed release
+on both hosts as described below. For this one transition, replace the
+ordinary previews and activations with these pair commands. Save both
+returned transaction IDs.
+
+```sh
+python scripts/deploy-ha.py preview-retirement --sha <40-character-sha>
+python scripts/deploy-ha.py worker-stop --host intelmac
+python scripts/deploy-ha.py worker-stop --host lugos-host
+python scripts/deploy-ha.py retire-gitlab --sha <40-character-sha>
+```
+
+Preview requires both workers loaded. The switch requires both paused. It
+checks both plans, drains one origin at a time, checks the shared inbox again
+and rolls back completed switches on failure. A failed prerequisite or an
+interrupted command requires inspecting both journals, selectors, process
+identities and authority before resuming. Resolve a mixed pair with the
+rollback procedure below. Leave the voters and authority records intact.
+Verify the enrolled policy and worker eligibility under the native identities
+before restarting Linux, then confirm its lease before starting the Mac.
+Preserve any GitHub audit imports awaiting operator action.
 
 After a coordinated retirement, inspect scheduled reconciliation on the active
 worker before and after the former reader retry deadline. Each pass must show
