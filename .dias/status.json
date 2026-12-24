@@ -2,19 +2,19 @@
   "schemaVersion": 1,
   "projectId": "cirra",
   "projectLabel": "Cirra",
-  "assessmentState": "unassessed",
+  "assessmentState": "scored",
   "assessmentScope": "current-milestone",
-  "percentComplete": null,
-  "milestonePhase": "operational-proof",
+  "percentComplete": 100,
+  "milestonePhase": "closeout",
   "portfolioGroup": "developer-tools",
   "displayPriority": 500,
-  "assessedAt": "2026-12-22T22:07:58Z",
+  "assessedAt": "2026-12-24T06:53:34Z",
   "confidence": "authoritative",
-  "currentMilestone": "Retire deprecated GitLab support and verify the GitHub service on both HA origins.",
-  "remainingSummary": "Live retirement waits for Linux authority, recovery evidence and an approved enrolled route-set transition. Prior v1.0.0 release evidence remains in the board.",
-  "nextChipId": "cirra:retire-gitlab-provider",
+  "currentMilestone": "GitLab retirement and GitHub service verification on both HA origins.",
+  "remainingSummary": "The retirement milestone is complete. All five waiting audits finished. Their medium and low findings remain in the reports for follow-up.",
+  "nextChipId": null,
   "source": {
-    "label": "Cirra HA reconciliation, queue census and coordinated deployment procedure",
-    "updatedAt": "2026-12-22"
+    "label": "Live worker lease, receiver probes, backup restore, incident receipts and GitHub audit checks",
+    "updatedAt": "2026-12-24"
   }
 }
