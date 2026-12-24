@@ -959,14 +959,14 @@
       "projectId": "cirra",
       "title": "Retire the deprecated GitLab integration",
       "summary": "GitHub is the production provider. Retain GitLab history and verify both HA origins after the coordinated retirement.",
-      "stage": "blocked",
+      "stage": "done",
       "sequence": 21,
       "prereqs": [],
       "linkedRunIds": [],
       "confidence": "authoritative",
       "timestamps": {
         "createdAt": "2026-12-22T22:07:58Z",
-        "updatedAt": "2026-12-22T22:07:58Z"
+        "updatedAt": "2026-12-24T06:53:34Z"
       },
       "evidence": [
         {
@@ -980,6 +980,18 @@
           "at": "2026-12-22T22:07:58Z",
           "kind": "stage-change",
           "message": "The Mac holds authority. The release sequence requires Linux authority and a recoverable backup. The enrolled route set also needs a coordinated transition."
+        },
+        {
+          "entryId": "cirra:retire-gitlab-provider:verified",
+          "at": "2026-12-24T06:53:34Z",
+          "kind": "stage-change",
+          "message": "Both origins run 5d1a1c5 with only the GitHub route. Linux holds the lease. GitHub reconciled, both receivers passed and the Intel Mac restored the new Linux backup."
+        },
+        {
+          "entryId": "cirra:retire-gitlab-provider:readiness",
+          "at": "2026-12-24T06:53:34Z",
+          "kind": "stage-change",
+          "message": "The check in 90c2fa9 verified all three bindings. Health and standby notifications resolved. All five audits finished and GitHub confirmed four passing PR checks."
         }
       ]
     }

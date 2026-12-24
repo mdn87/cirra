@@ -18,9 +18,18 @@ def test_native_probe_cannot_run_a_changed_worker_command(tmp_path):
 
 @pytest.mark.parametrize(
     ("count", "routing", "expected"),
-    [(5, True, ready.BINDINGS_OK), (4, True, "blocked/bindings"), (5, False, "blocked/routing")],
+    [
+        (3, True, ready.BINDINGS_OK),
+        (2, True, "blocked/bindings"),
+        (4, True, "blocked/bindings"),
+        (5, True, "blocked/bindings"),
+        (3, False, "blocked/routing"),
+    ],
 )
-def test_native_probe_observes_only_fixed_worker_bindings(tmp_path, count, routing, expected):
+@pytest.mark.parametrize("substitute", [False, True])
+def test_native_probe_observes_only_fixed_worker_bindings(
+    tmp_path, count, routing, expected, substitute
+):
     cfg = {
         "command": [
             f"{ready.BASE}/ha-current/.venv/bin/python",
@@ -35,7 +44,22 @@ def test_native_probe_observes_only_fixed_worker_bindings(tmp_path, count, routi
     state = tmp_path / "live"
     state.write_bytes(b"authoritative state")
 
+    def read(path):
+        if str(path).replace("\\", "/") == ready.CONFIG:
+            return json.dumps(cfg)
+        assert path.name == "worker.manifest.json"
+        return json.dumps(
+            {
+                "secrets": [
+                    {"env": "GITLAB_TOKEN" if substitute else "CIRRA_GITHUB_READER_TOKEN"},
+                    {"env": "CIRRA_GITHUB_APP_PRIVATE_KEY_PEM"},
+                    {"env": "CIRRA_WITNESS_KEY"},
+                ]
+            }
+        )
+
     def run(argv, **kwargs):
+        assert not substitute
         if argv[0] == "systemctl":
             return CompletedProcess(argv, 0, b"not-found\n", b"")
         assert argv == ready.native_command()
@@ -50,7 +74,9 @@ def test_native_probe_observes_only_fixed_worker_bindings(tmp_path, count, routi
         }
         return CompletedProcess(argv, 0, json.dumps(payload).encode(), b"")
 
-    assert ready.native_probe(read=lambda _: json.dumps(cfg), run=run) == expected
+    assert ready.native_probe(read=read, run=run) == (
+        "blocked/bindings" if substitute else expected
+    )
     assert state.read_bytes() == b"authoritative state"
 
 
@@ -93,7 +119,12 @@ def test_native_role_failure_keeps_the_deployed_diagnosis_bounded():
             b"private context\nCirra candidate could not load its role or routing credential.",
         )
 
-    assert ready.native_probe(read=lambda _: json.dumps(cfg), run=run) == "blocked/role-or-routing"
+    def read(path):
+        if path.name == "worker.manifest.json":
+            return json.dumps({"secrets": [{"env": name} for name in ready.WORKER_BINDINGS]})
+        return json.dumps(cfg)
+
+    assert ready.native_probe(read=read, run=run) == "blocked/role-or-routing"
 
 
 def test_code_and_work_are_safely_normalized(tmp_path):

@@ -19,6 +19,12 @@ LEGACY = "blocked/runtime-credential"
 UNIT = "cirra-ha-check-worker.service"
 BASE = "/srv/lugos/services/cirra"
 CONFIG = f"{BASE}/ha-launch/worker.check.json"
+WORKER_MANIFEST = f"{BASE}/ha-launch/worker.manifest.json"
+WORKER_BINDINGS = {
+    "CIRRA_GITHUB_READER_TOKEN",
+    "CIRRA_GITHUB_APP_PRIVATE_KEY_PEM",
+    "CIRRA_WITNESS_KEY",
+}
 DB = Path.home() / ".codex" / "sqlite" / "codex.db"
 QUIET = "Cirra scheduled check unchanged."
 WORK = re.compile(r"(?:completed|decision|blocked)/[A-Za-z0-9._@-]{1,100}")
@@ -85,9 +91,19 @@ def native_probe(*, read=Path.read_bytes, run=subprocess.run):
                 "worker",
                 "--check",
             ]
-            or config.get("manifest") != f"{BASE}/ha-launch/worker.manifest.json"
+            or config.get("manifest") != WORKER_MANIFEST
         ):
             return "check-error/config"
+        # Pin the GitHub-only role independently of the deployed launcher's count.
+        manifest = json.loads(read(Path(WORKER_MANIFEST)))
+        refs = manifest.get("secrets") if isinstance(manifest, dict) else None
+        if (
+            not isinstance(refs, list)
+            or len(refs) != len(WORKER_BINDINGS)
+            or any(not isinstance(row, dict) or not isinstance(row.get("env"), str) for row in refs)
+            or {row["env"] for row in refs} != WORKER_BINDINGS
+        ):
+            return "blocked/bindings"
         status = run(
             ["systemctl", "show", UNIT, "-p", "LoadState", "--value"],
             capture_output=True,
@@ -110,7 +126,11 @@ def native_probe(*, read=Path.read_bytes, run=subprocess.run):
         evidence = json.loads(check.stdout)
         if evidence["role"] != "worker" or evidence["archived_python"] is not True:
             return "check-error/output"
-        if evidence["role_binding_count"] != 5 or evidence["bootstrap_absent"] is not True:
+        if (
+            type(evidence["role_binding_count"]) is not int
+            or evidence["role_binding_count"] != len(WORKER_BINDINGS)
+            or evidence["bootstrap_absent"] is not True
+        ):
             return "blocked/bindings"
         if evidence["routing_ready"] is not True:
             return "blocked/routing"
