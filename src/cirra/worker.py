@@ -49,6 +49,9 @@ from cirra.store import Store
 # hour; `schedule_days` and `max_age_days` decide whether a check queues work.
 AUDIT_SCHEDULE_SECONDS = 3600
 MAX_PREFLIGHT_FAILURES = 6
+HEARTBEAT_INTERVAL_SECONDS = 30
+OBSERVER_RETENTION_DAYS = 7
+OBSERVER_PRUNE_INTERVAL_SECONDS = 86400
 
 
 @contextmanager
@@ -434,6 +437,55 @@ def heartbeat(queue, **extra):
     )
 
 
+class _HeartbeatPacer:
+    def __init__(self, interval=HEARTBEAT_INTERVAL_SECONDS):
+        self.interval = interval
+        self._last_at = None
+        self._last_key = None
+
+    def emit(self, queue, *, force=False, **extra):
+        key = (queue.directory.parent, tuple(sorted(extra.items())))
+        now = time.monotonic()
+        if (
+            not force
+            and self._last_at is not None
+            and key == self._last_key
+            and now - self._last_at < self.interval
+        ):
+            return False
+        heartbeat(queue, **extra)
+        self._last_at = now
+        self._last_key = key
+        return True
+
+    def invalidate(self):
+        self._last_at = None
+
+
+def prune_cold_observer_evidence(state_dir, *, days=OBSERVER_RETENTION_DAYS, now=None):
+    """Remove cold observer sandbox archives and Git objects, keeping receipts and witnesses."""
+    from cirra.retention import cold_observer_artifacts
+
+    root = Path(state_dir).resolve(strict=True)
+    removed = 0
+    for rel in cold_observer_artifacts(root, days=days, now=now):
+        target = root / rel
+        try:
+            target.unlink()
+            removed += 1
+        except FileNotFoundError:
+            continue
+        parent = target.parent
+        attempt_root = root / "observer" / rel.parts[1]
+        while parent != attempt_root and parent.is_relative_to(attempt_root):
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+    return removed
+
+
 def _retry_delay(config, failures, *, minimum=0):
     return min(
         max(config.retry_seconds, minimum) * 2 ** (failures - 1) * random.uniform(1, 1.25),
@@ -553,6 +605,7 @@ def run_worker(config, directory, process, *, once=False, stopped=None):
     queue.shared_inbox = shared
     policy = shared.quorum.config
     authority = DataAuthority(shared)
+    pacer = _HeartbeatPacer()
     next_restore = 0
     if policy.recovery_archive is not None and not selector.is_symlink():
         raise CirraError("automatic private restore requires a managed state-directory symlink")
@@ -605,7 +658,7 @@ def run_worker(config, directory, process, *, once=False, stopped=None):
                                 ),
                                 flush=True,
                             )
-                    heartbeat(queue, state="waiting_for_private_state")
+                    pacer.emit(queue, state="waiting_for_private_state")
                     if once:
                         raise QuorumUnavailable(
                             "this worker needs a verified current private state"
@@ -614,17 +667,18 @@ def run_worker(config, directory, process, *, once=False, stopped=None):
                     continue
                 owner = shared.quorum.acquire()
             if owner is not None:
+                pacer.invalidate()
                 with owner.maintaining():
                     return _work_as_owner(
                         config, queue, process, once, stopped, shared, owner, authority, selector
                     )
             if once:
                 raise QuorumUnavailable("another worker owns this cluster")
-            heartbeat(queue, state="standby")
+            pacer.emit(queue, state="standby")
         except QuorumUnavailable:
             if once:
                 raise
-            heartbeat(queue, state="waiting_for_quorum")
+            pacer.emit(queue, state="waiting_for_quorum")
         stopped.wait(config.poll_seconds)
     return None
 
@@ -664,7 +718,9 @@ def _work_as_owner(
         if owner is not None:
             owner.compare({}, {})
         activate(queue.directory.parent)
+        pacer = _HeartbeatPacer()
         next_reconcile = 0
+        next_observer_prune = 0
         audit_queue = AuditQueue(queue.directory.parent)
         while not stopped.is_set():
             if shared is not None:
@@ -689,7 +745,7 @@ def _work_as_owner(
                 )
                 ready = True  # Keep serving already accepted work while maintenance retries.
             if not ready:
-                heartbeat(queue)
+                pacer.emit(queue)
                 stopped.wait(0.05)
                 continue
             if shared is not None:
@@ -705,7 +761,23 @@ def _work_as_owner(
                     history=False,
                 )
                 next_reconcile = time.monotonic() + interval
-            heartbeat(queue)
+            if time.monotonic() >= next_observer_prune:
+                try:
+                    prune_cold_observer_evidence(queue.directory.parent)
+                except (CirraError, OSError, ValueError) as exc:
+                    print(
+                        json.dumps(
+                            {
+                                "level": "warning",
+                                "operation": "prune_cold_observer_evidence",
+                                "type": type(exc).__name__,
+                                "observed_at": utc_now(),
+                            }
+                        ),
+                        flush=True,
+                    )
+                next_observer_prune = time.monotonic() + OBSERVER_PRUNE_INTERVAL_SECONDS
+            pacer.emit(queue)
             job = work_once(config, queue, process)
             if shared is not None and job and job["state"] in ("done", "skipped", "attention"):
                 shared.settle(owner, job["id"], job["state"])
@@ -790,6 +862,8 @@ def _work_as_owner(
                         ),
                         flush=True,
                     )
+            if job or audit_job:
+                pacer.invalidate()
             if authority is not None and (job or audit_job):
                 authority.checkpoint(owner)
             if authority is not None:

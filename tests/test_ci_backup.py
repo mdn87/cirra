@@ -378,11 +378,19 @@ def test_idle_worker_heartbeat_overwrites_status_without_growing_history(tmp_pat
     # Production audit X06: every idle pass wrote a new fsync'd history file
     # (about 43,200 a day at the default 2-second poll).
     ticks = iter(f"2026-10-17T00:00:{second:02d}Z" for second in range(60))
+    clock = [100.0]
+
+    class AdvancingStop(StopAfter):
+        def wait(self, timeout=None):
+            clock[0] += 31.0
+            return super().wait(timeout)
+
     monkeypatch.setattr("cirra.worker.utc_now", lambda: next(ticks))
+    monkeypatch.setattr("cirra.worker.time.monotonic", lambda: clock[0])
     config = SimpleNamespace(
         routes={}, max_jobs=10, poll_seconds=2, reconcile_seconds=0, max_attempts=3
     )
-    run_worker(config, tmp_path, process=None, stopped=StopAfter(5))
+    run_worker(config, tmp_path, process=None, stopped=AdvancingStop(5))
     status = json.loads((tmp_path / "worker-status.json").read_text())
     assert status["state"] == "running"
     assert status["heartbeat_at"] == "2026-10-17T00:00:04Z"

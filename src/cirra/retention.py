@@ -13,6 +13,37 @@ from cirra.domain import CirraError
 AUDIT_PAGE_SIZE = 128
 
 
+def _eligible(path, cutoff):
+    # Work and history names are generated locally. Never cross a link or a junction.
+    return path.is_file() and path.resolve() == path.absolute() and path.stat().st_mtime < cutoff
+
+
+def cold_observer_artifacts(state_dir, *, days=30, now=None):
+    """Yield cold observer sandbox tarballs and git objects, keeping receipts and witnesses."""
+    root = Path(state_dir).resolve(strict=True)
+    if days < 7:
+        raise CirraError("cold evidence retention must be at least seven days")
+    cutoff = (time.time() if now is None else now) - days * 86400
+    for attempt in (root / "observer").glob("*-*"):
+        if not attempt.is_dir() or not re.fullmatch("[a-f0-9]{64}-[a-f0-9]{32}", attempt.name):
+            continue
+        receipt = attempt.parent / (attempt.name[:64] + ".json")
+        if not _eligible(receipt, cutoff):
+            continue
+        saved = json.loads(receipt.read_text(encoding="utf-8"))
+        if saved.get("state") not in ("observed", "published"):
+            continue
+        # Final witnesses still refer to the container log and source hash. Park
+        # only the source archives and Git object data used to prepare the sandbox.
+        for archive in (attempt / "source.tar", attempt / "input" / "source.tar"):
+            if _eligible(archive, cutoff):
+                yield archive.relative_to(root)
+        objects = attempt / "git" / "objects"
+        for path in objects.glob("*/*"):
+            if _eligible(path, cutoff):
+                yield path.relative_to(root)
+
+
 def cold_evidence(state_dir, *, days=30, now=None):
     """Relative regular files only. Keep active records, current receipts and replay keys."""
     root = Path(state_dir).resolve(strict=True)
@@ -21,10 +52,7 @@ def cold_evidence(state_dir, *, days=30, now=None):
     cutoff = (time.time() if now is None else now) - days * 86400
 
     def eligible(path):
-        # Work and history names are generated locally. Never cross a link or a junction.
-        return (
-            path.is_file() and path.resolve() == path.absolute() and path.stat().st_mtime < cutoff
-        )
+        return _eligible(path, cutoff)
 
     for kind in ("queue", "audit-queue"):
         for path in (root / kind / "archive").glob("*.json"):
@@ -71,24 +99,7 @@ def cold_evidence(state_dir, *, days=30, now=None):
                 if re.fullmatch("[a-f0-9]{64}-[a-f0-9]{32}", path.stem) and eligible(path):
                     yield path.relative_to(root)
 
-    for attempt in (root / "observer").glob("*-*"):
-        if not attempt.is_dir() or not re.fullmatch("[a-f0-9]{64}-[a-f0-9]{32}", attempt.name):
-            continue
-        receipt = attempt.parent / (attempt.name[:64] + ".json")
-        if not eligible(receipt):
-            continue
-        saved = json.loads(receipt.read_text(encoding="utf-8"))
-        if saved.get("state") not in ("observed", "published"):
-            continue
-        # Final witnesses still refer to the container log and source hash. Park
-        # only the source archives and Git object data used to prepare the sandbox.
-        for archive in (attempt / "source.tar", attempt / "input" / "source.tar"):
-            if eligible(archive):
-                yield archive.relative_to(root)
-        objects = attempt / "git" / "objects"
-        for path in objects.glob("*/*"):
-            if eligible(path):
-                yield path.relative_to(root)
+    yield from cold_observer_artifacts(root, days=days, now=now)
 
     # Audit agents append to work/agent.log. A final stored attempt and the
     # removal of its worker checkout distinguish a closed log from idle work.

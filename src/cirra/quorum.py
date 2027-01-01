@@ -158,6 +158,12 @@ class Quorum:
         if reply.status != 200 or len(raw) > MAX_REPLY:
             raise QuorumUnavailable("voter did not confirm a bounded response")
         obj = json.loads(raw)
+        if (
+            path == "lease/keepalive"
+            and isinstance(obj, dict)
+            and isinstance(obj.get("result"), dict)
+        ):
+            obj = obj["result"]
         header = obj.get("header") if isinstance(obj, dict) else None
         if not isinstance(header, dict) or str(header.get("cluster_id")) != self.config.cluster_id:
             raise QuorumUnavailable("voter returned an invalid or different cluster identity")
@@ -264,11 +270,25 @@ class Quorum:
             raise QuorumUnavailable("voter returned an invalid lease")
         return lease
 
+    def keepalive(self, lease):
+        result = self.call("lease/keepalive", {"ID": str(lease)})
+        if str(result.get("ID", "")) != str(lease):
+            raise QuorumUnavailable("voter returned an unexpected keepalive lease")
+        raw_ttl = result.get("TTL", 0)
+        try:
+            return max(0, int(raw_ttl))
+        except (TypeError, ValueError) as exc:
+            raise QuorumUnavailable("voter returned an invalid keepalive TTL") from exc
+
+    def revoke(self, lease):
+        self.call("lease/revoke", {"ID": str(lease)})
+
     def acquire(self):
         if self.get(OWNER_KEY) is not None:
             return None
         owner = Owner(self)
         lease = self.lease()
+        owner.lease_id = lease
         if self.compare({OWNER_KEY: None}, {OWNER_KEY: owner.token}, leases={OWNER_KEY: lease}):
             owner.check_lifetime()
             return owner
@@ -280,9 +300,10 @@ class Quorum:
 
 
 class Owner:
-    def __init__(self, quorum):
+    def __init__(self, quorum, *, lease_id=None):
         self.quorum = quorum
         self.token = uuid.uuid4().hex
+        self.lease_id = lease_id
         self.lost = threading.Event()
         ttl = getattr(getattr(quorum, "config", None), "lease_seconds", None)
         # Start before the lease request: network time must never extend its TTL.
@@ -311,6 +332,14 @@ class Owner:
     def renew(self):
         self.check_lifetime()
         started = time.monotonic()
+        if self.lease_id is not None and hasattr(self.quorum, "keepalive"):
+            ttl = self.quorum.keepalive(self.lease_id)
+            self.check_lifetime()
+            if ttl <= 0:
+                self.lost.set()
+                raise OwnershipLost("worker lease expired")
+            self.deadline = started + min(self.quorum.config.lease_seconds, ttl)
+            return
         lease = self.quorum.lease()
         self.check_lifetime()
         if not self.quorum.compare(
@@ -357,3 +386,8 @@ class Owner:
                 self.quorum.compare({OWNER_KEY: self.token}, {}, deletes=[OWNER_KEY])
             except QuorumUnavailable:
                 pass
+            if self.lease_id is not None and hasattr(self.quorum, "revoke"):
+                try:
+                    self.quorum.revoke(self.lease_id)
+                except QuorumUnavailable:
+                    pass
