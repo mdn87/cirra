@@ -410,7 +410,7 @@ def _read_manifest(bundle, key):
     return manifest
 
 
-def _restore(archive, staged, key):
+def _restore(archive, staged, key, *, sync=True):
     try:
         with zipfile.ZipFile(archive) as bundle:
             manifest = _read_manifest(bundle, key)
@@ -424,7 +424,8 @@ def _restore(archive, staged, key):
                 with bundle.open("state/" + name) as source, path.open("xb") as target:
                     size, sha = _copy(source, target, entry["size"])
                     target.flush()
-                    os.fsync(target.fileno())
+                    if sync:
+                        os.fsync(target.fileno())
                 if size != entry["size"] or sha != entry["sha256"]:
                     raise CirraError("a restored private file differs from its signed digest")
             _verify_state(staged, key)
@@ -437,9 +438,10 @@ def _restore(archive, staged, key):
                 if name != "data-restored.json":
                     os.utime(path, ns=(entry["mtime_ns"], entry["mtime_ns"]))
                 path.chmod(entry["mode"])
-                if entry["type"] == "dir":
+                if sync and entry["type"] == "dir":
                     sync_directory(path)
-            sync_directory(staged)
+            if sync:
+                sync_directory(staged)
             return receipt
     except (zipfile.BadZipFile, EOFError):
         raise CirraError("the private transfer archive is incomplete or corrupt") from None
@@ -454,7 +456,7 @@ def _empty_target(path):
     return info.st_dev, info.st_ino
 
 
-def restore_into(archive, new_empty_state, witness_key):
+def restore_into(archive, new_empty_state, witness_key, *, sync=True):
     """Validate in new private scratch before exposing a restored tree to its caller."""
     archive = Path(archive).absolute()
     if not stat.S_ISREG(archive.lstat().st_mode):
@@ -464,7 +466,7 @@ def restore_into(archive, new_empty_state, witness_key):
     with tempfile.TemporaryDirectory(dir=target.parent) as scratch:
         staged = Path(scratch) / "state"
         staged.mkdir(mode=0o700)
-        receipt = _restore(archive, staged, _key(witness_key))
+        receipt = _restore(archive, staged, _key(witness_key), sync=sync)
         if _empty_target(target) != identity:
             raise CirraError("the private restore destination changed during verification")
         if os.name == "nt" and identity is not None:
@@ -725,7 +727,7 @@ def _download(snapshot_id, host, destination, key):
         raise CirraError("the downloaded private archive is incomplete or corrupt")
     destination.chmod(0o600)
     with tempfile.TemporaryDirectory(dir=destination.parent) as scratch:
-        receipt = restore_into(destination, Path(scratch) / "verified", key)
+        receipt = restore_into(destination, Path(scratch) / "verified", key, sync=False)
     if receipt["host"] != host or not _fresh(receipt):
         raise CirraError("the signed private recovery point has expired or belongs to another host")
     if _timestamp(receipt["captured_at"]).replace(microsecond=0) != selected[0]:
