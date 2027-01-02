@@ -198,7 +198,7 @@ def mac_runtime_manifests(p, files, *, installed):
                 raise ValueError("ambiguous Mac role manifest replacement")
             files[runtime] = projected
             files[unit] = raw.replace(str(original).encode(), str(runtime).encode())
-    if len(ids) != 7:
+    if len(ids) not in (7, 9):
         raise ValueError("unexpected native Cirra grant set")
 
 

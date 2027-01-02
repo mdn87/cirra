@@ -3,7 +3,9 @@
 import json
 import uuid
 
+from cirra.api_reviewer import API_PROVENANCE, model_matches
 from cirra.audit import SEVERITIES
+from cirra.config import API_REVIEWERS
 from cirra.domain import CirraError, digest
 from cirra.github import native_id, pull_merge_ref, record, revisions, target_revision
 from cirra.policy import assess_checks
@@ -49,16 +51,44 @@ def merge_revision(client, change, branch):
     return merge
 
 
+def _verified_automatic_review(report):
+    review = report["review"]
+    if review["outcome"] != "succeeded":
+        return False
+    session = review.get("session") or {}
+    configured = report["inputs"]["reviewer"]
+    kind = configured.get("kind")
+    if kind == "claude":
+        return session.get("tool") == "claude" and session.get("provenance") == "cli_transport"
+    if kind in API_REVIEWERS:
+        if session.get("provenance") != API_PROVENANCE:
+            return False
+        if not isinstance(session.get("id"), str) or not session["id"]:
+            return False
+        executed = review.get("executed_reviewer")
+        chain = configured.get("chain")
+        if not isinstance(executed, dict) or not isinstance(chain, list):
+            return False
+        matched = any(
+            isinstance(entry, dict)
+            and all(
+                executed.get(field) == entry.get(field)
+                for field in ("kind", "endpoint", "model", "version")
+            )
+            for entry in chain
+        )
+        return (
+            matched
+            and session.get("tool") == executed["kind"]
+            and model_matches(executed["model"], session.get("model", ""))
+        )
+    return False
+
+
 def verdict(report, threshold):
     """Return the conclusion and Markdown summary from the first applicable gate rule."""
     review, ci = report["review"], report["ci"]
-    session = review.get("session") or {}
-    if (
-        review["outcome"] != "succeeded"
-        or report["inputs"]["reviewer"]["kind"] != "claude"
-        or session.get("tool") != "claude"
-        or session.get("provenance") != "cli_transport"
-    ):
+    if not _verified_automatic_review(report):
         return "failure", with_next_step(
             "Cirra could not verify a completed automatic code review.", reviewer_next_step(review)
         )

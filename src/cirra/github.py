@@ -11,6 +11,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from cirra.config import AUTOMATIC_REVIEWERS
 from cirra.domain import (
     CirraError,
     ProviderAccessDenied,
@@ -477,8 +478,8 @@ def collect(
     number(max_pages, "check page limit", 1, 100, integral=True)
     if reviewed_target is not None:
         sha(reviewed_target)
-    if config.reviewer_kind not in ("session", "claude"):
-        raise CirraError("live collection requires a session or claude reviewer policy")
+    if config.reviewer_kind not in ("session", *AUTOMATIC_REVIEWERS):
+        raise CirraError("live collection requires a session or automatic reviewer policy")
     client = client if client is not None else GitHubClient(repository)
     repo, _ = client.get()
     record(repo)

@@ -12,6 +12,26 @@ from cirra.domain import CirraError, fields, number, string
 
 REVIEW_OUTPUTS = ("cirra/review", "cirra/code-review")
 DEFAULT_INTERMEDIATE_COMPARISONS = 32
+API_REVIEWERS = ("anthropic_api", "openai_api")
+AUTOMATIC_REVIEWERS = ("claude", *API_REVIEWERS)
+PROVIDER_ENDPOINTS = {
+    "fake": "fake://local",
+    "session": "session://manual",
+    "claude": "cli://claude",
+    "anthropic_api": "https://api.anthropic.com/v1/messages",
+    "openai_api": "https://api.openai.com/v1/responses",
+}
+PROVIDER_CREDENTIALS = {
+    "anthropic_api": "CIRRA_ANTHROPIC_API_KEY",
+    "openai_api": "CIRRA_OPENAI_API_KEY",
+}
+
+
+@dataclass(frozen=True)
+class ReviewerTier:
+    kind: str
+    endpoint: str
+    model: str
 
 
 @dataclass(frozen=True)
@@ -57,6 +77,14 @@ class Config:
     review_budget_usd: float = 1
     audit: AuditPolicy | None = None
     merge_gate: MergeGate | None = None
+    fallbacks: tuple[ReviewerTier, ...] = ()
+
+    @property
+    def reviewer_chain(self):
+        return (
+            ReviewerTier(self.reviewer_kind, self.reviewer_endpoint, self.model),
+            *self.fallbacks,
+        )
 
 
 def load_config(path):
@@ -105,14 +133,38 @@ def load_config(path):
             raise CirraError("duplicate expected check or Cirra's own output in policy")
         identities.add(identity)
     reviewer = fields(
-        data["reviewer"], ["kind", "endpoint", "model"], ["merge_gate"], label="reviewer"
+        data["reviewer"],
+        ["kind", "endpoint", "model"],
+        ["merge_gate", "fallbacks"],
+        label="reviewer",
     )
-    endpoints = {"fake": "fake://local", "session": "session://manual", "claude": "cli://claude"}
-    if not isinstance(reviewer["kind"], str) or reviewer["kind"] not in endpoints:
-        raise CirraError("reviewer kind must be fake, session, or claude")
-    if reviewer["endpoint"] != endpoints[reviewer["kind"]]:
+    if not isinstance(reviewer["kind"], str) or reviewer["kind"] not in PROVIDER_ENDPOINTS:
+        raise CirraError(
+            "reviewer kind must be fake, session, claude, anthropic_api, or openai_api"
+        )
+    if reviewer["endpoint"] != PROVIDER_ENDPOINTS[reviewer["kind"]]:
         raise CirraError("reviewer endpoint does not match the selected kind")
     string(reviewer["model"], "model")
+    fallbacks = []
+    if "fallbacks" in reviewer:
+        if reviewer["kind"] not in API_REVIEWERS:
+            raise CirraError("reviewer fallbacks are supported only for direct HTTPS API policies")
+        raw_fallbacks = reviewer["fallbacks"]
+        if not isinstance(raw_fallbacks, list) or not 1 <= len(raw_fallbacks) <= 1:
+            raise CirraError("reviewer fallbacks must be a list of exactly one API fallback in v1")
+        seen = {(reviewer["kind"], reviewer["model"])}
+        for entry in raw_fallbacks:
+            item = fields(entry, ["kind", "endpoint", "model"], [], label="reviewer fallback")
+            if not isinstance(item["kind"], str) or item["kind"] not in API_REVIEWERS:
+                raise CirraError("reviewer fallback kind must be anthropic_api or openai_api")
+            if item["endpoint"] != PROVIDER_ENDPOINTS[item["kind"]]:
+                raise CirraError("reviewer fallback endpoint does not match the selected kind")
+            string(item["model"], "fallback model")
+            key = (item["kind"], item["model"])
+            if key in seen:
+                raise CirraError("duplicate reviewer tier in fallback chain")
+            seen.add(key)
+            fallbacks.append(ReviewerTier(item["kind"], item["endpoint"], item["model"]))
     limits = fields(
         data["limits"],
         [
@@ -145,7 +197,7 @@ def load_config(path):
         branch = string(settings["branch"], "merge gate target branch", 255)
         if (
             settings["block_at"] not in SEVERITIES
-            or reviewer["kind"] != "claude"
+            or reviewer["kind"] not in AUTOMATIC_REVIEWERS
             or limits["max_findings"] == 0
             or any(repo["provider"] != "github" for repo in repositories)
             or not any(
@@ -156,7 +208,8 @@ def load_config(path):
             )
         ):
             raise CirraError(
-                "merge gate needs GitHub, Claude findings, a severity and a pinned isolated check"
+                "merge gate needs GitHub, automatic reviewer findings, a severity "
+                "and a pinned isolated check"
             )
         comparison_limit = number(
             settings.get("max_intermediate_comparisons", DEFAULT_INTERMEDIATE_COMPARISONS),
@@ -178,4 +231,5 @@ def load_config(path):
         **limits,
         audit=load_audit_policy(data["audit"]) if "audit" in data else None,
         merge_gate=gate,
+        fallbacks=tuple(fallbacks),
     )

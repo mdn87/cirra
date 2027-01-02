@@ -25,7 +25,7 @@ def unique_object(pairs):
     return value
 
 
-def validate_response(response, snapshot, config):
+def validate_response(response, snapshot, config, *, reviewer_model=None):
     try:
         if len(response.encode()) > config.max_response_bytes:
             raise CirraError("reviewer response byte limit exceeded")
@@ -58,7 +58,9 @@ def validate_response(response, snapshot, config):
                 raise CirraError("finding line range is outside the captured diff side")
             string(finding["title"], "finding title", 300)
             string(finding["evidence"], "finding evidence", 4000)
-            findings.append({**finding, "old_path": file.old_path, "reviewer": config.model})
+            findings.append(
+                {**finding, "old_path": file.old_path, "reviewer": reviewer_model or config.model}
+            )
         notes = [string(note, "review note", 4000) for note in data["notes"]]
         return {"outcome": "succeeded", "findings": findings, "notes": notes, "errors": []}
     except (CirraError, ValueError, TypeError, RecursionError) as exc:
