@@ -160,3 +160,5 @@ environment; no credential file is loaded.
 A GitHub publisher specifies `private_key_env: CIRRA_GITHUB_APP_PRIVATE_KEY_PEM` and maps
 that name to a BWS secret in the worker manifest. An absent injected key fails
 closed. The worker uses the selected key in memory.
+
+<!-- cirra-api-reviewer-smoke-1 -->
