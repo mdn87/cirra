@@ -737,11 +737,16 @@ class AuditQueue:
         work_key = digest([repository_key(identity["repository"]), scope, identity["tier"]])
         with self._lock():
             jobs = self.archive(self.jobs(), time.time())
+            states = (
+                (*ACTIVE_AUDIT, "attention")
+                if fresh and reason == "schedule"
+                else (ACTIVE_AUDIT if fresh else (*ACTIVE_AUDIT, "done"))
+            )
             for job in jobs:
                 if (
                     job["audit_id"] == audit_id
                     and job["scope"] == scope
-                    and job["state"] in (ACTIVE_AUDIT if fresh else (*ACTIVE_AUDIT, "done"))
+                    and job["state"] in states
                     and not job["cancel_requested"]
                     and not job["superseded_by"]
                 ):

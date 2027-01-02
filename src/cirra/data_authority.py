@@ -10,8 +10,58 @@ from cirra.publish import write_receipt
 from cirra.quorum import QuorumUnavailable
 
 AUTHORITY = "data/authority"
+FAILBACK_READY = "data/failback-ready"
+FAILBACK_HANDOFF = "data/failback-handoff"
+FAILBACK_LAST = "data/failback-last"
+FAILBACK_READY_TTL = 60
+FAILBACK_MISSING_GRACE = 60
+DEFAULT_FAILBACK_SOAK = 300
+DEFAULT_FAILBACK_COOLDOWN = 1800
+DEFAULT_FAILBACK_HANDOFF_TIMEOUT = 1800
 DAY = 24 * 60 * 60
 HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def _compare(owner, checks, puts, deletes=()):
+    if deletes:
+        return owner.compare(checks, puts, deletes=deletes)
+    return owner.compare(checks, puts)
+
+
+def valid_failback_ready(record):
+    return (
+        isinstance(record, dict)
+        and set(record) == {"host", "epoch", "ready_since"}
+        and all(isinstance(record[k], str) and HEX.fullmatch(record[k]) for k in ("host", "epoch"))
+        and type(record["ready_since"]) is int
+    )
+
+
+def valid_failback_handoff(record):
+    return (
+        isinstance(record, dict)
+        and set(record)
+        == {"host", "target", "epoch", "tip", "started_at", "deadline", "backup_ready"}
+        and all(
+            isinstance(record[k], str) and HEX.fullmatch(record[k])
+            for k in ("host", "target", "epoch", "tip")
+        )
+        and type(record["started_at"]) is int
+        and type(record["deadline"]) is int
+        and record["deadline"] >= record["started_at"]
+        and type(record["backup_ready"]) is bool
+    )
+
+
+def valid_failback_last(record):
+    return (
+        isinstance(record, dict)
+        and set(record) == {"at", "epoch", "from_epoch"}
+        and type(record["at"]) is int
+        and all(
+            isinstance(record[k], str) and HEX.fullmatch(record[k]) for k in ("epoch", "from_epoch")
+        )
+    )
 
 
 def _read(path):
@@ -137,8 +187,7 @@ class DataAuthority:
             allowed = current["target"] == self.host and local == current
         else:
             allowed = (
-                self.host == self.secondary
-                and current["host"] == self.primary
+                current["host"] != self.host
                 and local["host"] == current["host"]
                 and local["epoch"] == current["epoch"]
                 and local["target"] is None
@@ -174,28 +223,223 @@ class DataAuthority:
         if (
             current
             and current["host"] != self.host
-            and (
-                current["target"] == self.host
-                or (
-                    current["target"] is None
-                    and self.host == self.secondary
-                    and current["host"] == self.primary
-                )
-            )
+            and (current["target"] == self.host or current["target"] is None)
         ):
             return current["host"]
         return None
 
-    def _commit(self, owner, old, new):
+    def _optional_record(self, client, key, validator):
+        raw = client.get(key)
+        if raw is None:
+            return None
+        try:
+            record = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        if not validator(record) or raw != canonical(record):
+            return None
+        return record
+
+    def failback_ready(self, client=None):
+        return self._optional_record(client or self.quorum, FAILBACK_READY, valid_failback_ready)
+
+    def failback_handoff(self, client=None):
+        return self._optional_record(
+            client or self.quorum, FAILBACK_HANDOFF, valid_failback_handoff
+        )
+
+    def failback_last(self, client=None):
+        return self._optional_record(client or self.quorum, FAILBACK_LAST, valid_failback_last)
+
+    def _auto_failback_enabled(self):
+        return getattr(self.config, "auto_failback", True) is True
+
+    def _cooldown_satisfied(self, client, now):
+        cooldown = getattr(self.config, "failback_cooldown_seconds", DEFAULT_FAILBACK_COOLDOWN)
+        last = self.failback_last(client)
+        return last is None or now - last["at"] >= cooldown
+
+    def failback_target_epoch(self, now=None):
+        """Return the active secondary epoch when preferred primary should advertise readiness."""
+        if not self._auto_failback_enabled() or self.host != self.primary:
+            return None
+        current = self._current(self.quorum)
+        if not current or current["host"] != self.secondary:
+            return None
+        if current["target"] == self.primary:
+            return current["epoch"]
+        if current["target"] is not None:
+            return None
+        now = _stamp() if now is None else now
+        if not self._cooldown_satisfied(self.quorum, now):
+            return None
+        return current["epoch"]
+
+    def should_begin_failback(self, now=None):
+        """Return True on the active secondary once the preferred primary soaked cleanly."""
+        if not self._auto_failback_enabled() or self.host != self.secondary:
+            return False
+        current = self._current(self.quorum)
+        if not self._original(current, self._local(current)):
+            return False
+        ready = self.failback_ready(self.quorum)
+        if not ready or ready["host"] != self.primary or ready["epoch"] != current["epoch"]:
+            return False
+        now = _stamp() if now is None else now
+        soak = getattr(self.config, "failback_soak_seconds", DEFAULT_FAILBACK_SOAK)
+        if now - ready["ready_since"] < soak:
+            return False
+        return self._cooldown_satisfied(self.quorum, now)
+
+    def begin_failback_handoff(self, owner, *, timeout_seconds=None, now=None):
+        """Atomically freeze secondary authority for preferred primary with a bounded deadline."""
+        if self.host != self.secondary:
+            raise CirraError("only the active standby host can begin automatic failback")
+        current = self._current(owner)
+        if not self._original(current, self._local(current)):
+            raise QuorumUnavailable(
+                "automatic failback requires the original unfrozen secondary state"
+            )
+        self._finish_local(current)
+        now = _stamp() if now is None else now
+        timeout = (
+            getattr(
+                self.config,
+                "failback_handoff_timeout_seconds",
+                DEFAULT_FAILBACK_HANDOFF_TIMEOUT,
+            )
+            if timeout_seconds is None
+            else timeout_seconds
+        )
+        frozen = {
+            **current,
+            "tip": self._token(),
+            "session": digest(["private-session", owner.token]),
+            "target": self.primary,
+        }
+        handoff = {
+            "host": self.secondary,
+            "target": self.primary,
+            "epoch": current["epoch"],
+            "tip": frozen["tip"],
+            "started_at": now,
+            "deadline": now + timeout,
+            "backup_ready": False,
+        }
+        self._commit(
+            owner,
+            current,
+            frozen,
+            extra_puts={FAILBACK_HANDOFF: canonical(handoff)},
+        )
+        return handoff
+
+    def handoff_backup_complete(self, now=None):
+        """Return True once data-backup.json matches this host's exact frozen handoff tip."""
+        local = _read(self.root / "data-authority.json")
+        if (
+            not valid_authority(local)
+            or local["host"] != self.host
+            or local["target"] != self.primary
+        ):
+            return False
+        now = _stamp() if now is None else now
+        return self._receipt_time("data-backup.json", local, now, exact=True) is not None
+
+    def mark_failback_backup_ready(self, owner):
+        current = self._current(owner)
+        handoff = self.failback_handoff(owner)
+        if (
+            not current
+            or not handoff
+            or current["host"] != self.host
+            or current["target"] != self.primary
+            or handoff["epoch"] != current["epoch"]
+            or handoff["tip"] != current["tip"]
+        ):
+            raise QuorumUnavailable("failback handoff changed before backup publication")
+        updated = {**handoff, "backup_ready": True}
+        if not owner.compare(
+            {AUTHORITY: canonical(current), FAILBACK_HANDOFF: canonical(handoff)},
+            {FAILBACK_HANDOFF: canonical(updated)},
+        ):
+            raise QuorumUnavailable("failback handoff changed during backup completion")
+        return updated
+
+    def handoff_timed_out_or_target_gone(self, handoff, now=None):
+        now = _stamp() if now is None else now
+        if now >= handoff["deadline"]:
+            return True
+        ready = self.failback_ready(self.quorum)
+        if ready is None or ready["host"] != self.primary or ready["epoch"] != handoff["epoch"]:
+            return now - handoff["started_at"] >= FAILBACK_MISSING_GRACE
+        return False
+
+    def should_abort_stale_handoff(self, now=None):
+        """Return True on secondary if an automatic failback handoff expired or target vanished."""
+        if self.host != self.secondary:
+            return False
+        current = self._current(self.quorum)
+        if (
+            not current
+            or current["host"] != self.host
+            or current["target"] != self.primary
+            or self._local(current) != current
+            or self._restored_own_tenure(current)
+        ):
+            return False
+        handoff = self.failback_handoff(self.quorum)
+        if (
+            not handoff
+            or handoff["host"] != self.host
+            or handoff["target"] != self.primary
+            or handoff["epoch"] != current["epoch"]
+            or handoff["tip"] != current["tip"]
+        ):
+            return False
+        return self.handoff_timed_out_or_target_gone(handoff, now=now)
+
+    def abort_failback_handoff(self, owner):
+        """Atomically unfreeze an automatic failback handoff back to this untouched secondary."""
+        if self.host != self.secondary:
+            raise CirraError("only the frozen secondary host can abort automatic failback")
+        current = self._current(owner)
+        if (
+            not current
+            or current["host"] != self.host
+            or current["target"] != self.primary
+            or self._local(current) != current
+            or self._restored_own_tenure(current)
+        ):
+            raise QuorumUnavailable("failback handoff is no longer active on this host")
+        self._finish_local(current)
+        unfrozen = {
+            **current,
+            "tip": self._token(),
+            "session": digest(["private-session", owner.token]),
+            "target": None,
+        }
+        deletes = (FAILBACK_HANDOFF,) if owner.get(FAILBACK_HANDOFF) is not None else ()
+        self._commit(owner, current, unfrozen, deletes=deletes)
+        return unfrozen
+
+    def failback_status(self):
+        return {
+            "auto_failback": self._auto_failback_enabled(),
+            "ready": self.failback_ready(self.quorum),
+            "handoff": self.failback_handoff(self.quorum),
+            "last": self.failback_last(self.quorum),
+        }
+
+    def _commit(self, owner, old, new, *, extra_puts=None, deletes=()):
         local = _read(self.root / "data-authority.json")
         write_receipt(
             self.root / "data-authority-intent.json",
             {"before_local": local, "after": new},
             history=False,
         )
-        if not owner.compare(
-            {AUTHORITY: canonical(old) if old else None}, {AUTHORITY: canonical(new)}
-        ):
+        puts = {AUTHORITY: canonical(new), **(extra_puts or {})}
+        if not _compare(owner, {AUTHORITY: canonical(old) if old else None}, puts, deletes=deletes):
             raise QuorumUnavailable("data-host authority changed during the transition")
         write_receipt(self.root / "data-authority.json", new, history=False)
 
@@ -243,10 +487,21 @@ class DataAuthority:
         self._finish_local(current)
         if current["host"] != self.host:
             local = self._local(current)
-            captured = self._receipt_time("data-restored.json", local, _stamp(), exact=True)
+            now = _stamp()
+            captured = self._receipt_time("data-restored.json", local, now, exact=True)
             if captured is None:
                 raise QuorumUnavailable("the restored private state expired during promotion")
-            self._commit(owner, current, self._new(owner, captured))
+            new = self._new(owner, captured)
+            handoff = self.failback_handoff(owner)
+            extra_puts = {}
+            deletes = ()
+            if handoff is not None:
+                deletes = (FAILBACK_HANDOFF,)
+                if self.host == self.primary and handoff["epoch"] == current["epoch"]:
+                    extra_puts[FAILBACK_LAST] = canonical(
+                        {"at": now, "epoch": new["epoch"], "from_epoch": current["epoch"]}
+                    )
+            self._commit(owner, current, new, extra_puts=extra_puts, deletes=deletes)
         else:
             self._bind_session(owner, current)
 

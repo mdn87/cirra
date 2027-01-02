@@ -523,10 +523,10 @@ def _request(control):
     return record
 
 
-def _check_live(owner, authority):
+def _check_live(owner, authority, *, allow_frozen=False):
     raw = canonical(authority)
     if (
-        authority["target"] is not None
+        (not allow_frozen and authority["target"] is not None)
         or authority["session"] != digest(["private-session", owner.token])
         or owner.get(AUTHORITY) != raw
         or not owner.compare({AUTHORITY: raw}, {})
@@ -546,6 +546,39 @@ def _matches_tenure(receipt, authority):
     )
 
 
+def _matches_tip(receipt, authority):
+    return _matches_tenure(receipt, authority) and receipt["tip"] == authority["tip"]
+
+
+def _handoff_marker(control, authority):
+    marker = _record(control / "handoff-needed.json")
+    if not isinstance(marker, dict):
+        return False
+    return set(marker) == {"host", "epoch", "tip"} and all(
+        marker[k] == authority[k] for k in ("host", "epoch", "tip")
+    )
+
+
+def mark_handoff_backup_needed(root, authority):
+    """Signal the separate backup agent to capture and verify an exact frozen handoff tip."""
+    root = Path(root).resolve(strict=True)
+    control = _control(root)
+    control.mkdir(mode=0o700, exist_ok=True)
+    _private_directory(control)
+    write_receipt(
+        control / "handoff-needed.json",
+        _projection(authority),
+        history=False,
+    )
+
+
+def clear_handoff_backup_needed(root):
+    root = Path(root).resolve(strict=True)
+    control = _control(root)
+    if control.is_dir():
+        (control / "handoff-needed.json").unlink(missing_ok=True)
+
+
 def _check_ack(verified, ready, authority):
     if (
         not _matches_tenure(ready, authority)
@@ -561,7 +594,7 @@ def capture_pending(root):
     return os.path.lexists(_control(Path(root).resolve(strict=True)) / "request.json")
 
 
-def capture_requested(root, owner, witness_key=None):
+def capture_requested(root, owner, witness_key=None, *, allow_frozen=False):
     """Capture under existing worker ownership after a completed or idle pass."""
     root = Path(root).resolve(strict=True)
     control = _control(root)
@@ -572,15 +605,17 @@ def capture_requested(root, owner, witness_key=None):
     if request is None:
         return None
     authority = _authority(root)
-    if (
-        any(request[k] != authority[k] for k in ("host", "epoch"))
-        or authority["target"] is not None
-    ):
+    frozen = authority["target"] is not None
+    if any(request[k] != authority[k] for k in ("host", "epoch")):
+        return None
+    if frozen and not (allow_frozen and _handoff_marker(control, authority)):
         return None
     request_id = request["id"]
     ready_path = control / (request_id + ".ready.json")
     ready = _record(ready_path)
     verified = _record(control / (request_id + ".verified.json"))
+    if frozen and ready is not None and not _matches_tip(ready, authority):
+        return None
     if ready is not None and verified is None:
         return None
     if verified is not None:
@@ -593,11 +628,11 @@ def capture_requested(root, owner, witness_key=None):
     ):
         if _request(control) != request:
             return None
-        _check_live(owner, authority)
+        _check_live(owner, authority, allow_frozen=frozen and allow_frozen)
         if verified is not None:
             if not _fresh(ready):
                 raise CirraError("the independently restored capture has expired")
-            _check_live(owner, authority)
+            _check_live(owner, authority, allow_frozen=frozen and allow_frozen)
             if _record(root / "data-backup.json") != ready:
                 write_receipt(root / "data-backup.json", ready, history=False)
             return ready
@@ -609,13 +644,15 @@ def capture_requested(root, owner, witness_key=None):
         if archive.exists():
             with tempfile.TemporaryDirectory(dir=control) as scratch:
                 ready = restore_into(archive, Path(scratch) / "verify", witness_key())
-            if any(ready[k] != authority[k] for k in ("epoch", "host")) or _timestamp(
-                ready["captured_at"]
-            ) < _timestamp(request["created_at"]):
+            if (
+                any(ready[k] != authority[k] for k in ("epoch", "host"))
+                or (frozen and ready["tip"] != authority["tip"])
+                or _timestamp(ready["captured_at"]) < _timestamp(request["created_at"])
+            ):
                 raise CirraError("the interrupted private capture belongs to another request")
         else:
             ready = capture_quiesced(root, archive, witness_key())
-        _check_live(owner, authority)
+        _check_live(owner, authority, allow_frozen=frozen and allow_frozen)
         write_receipt(ready_path, ready, history=False)
         return ready
 
@@ -839,9 +876,13 @@ def scheduled_backup(state, expected_host, witness_key, *, wait_seconds=120):
     if os.name == "posix" and os.geteuid() == 0 and state.stat().st_uid != 0:
         raise CirraError("run the private backup agent as the service account that owns this state")
     authority = _authority(state)
-    if authority["host"] != host or authority["target"] is not None:
+    if authority["host"] != host:
         return _response("standby", _utc() + CHECK_PERIOD)
     control = _control(state)
+    handoff = authority["target"] is not None
+    if handoff:
+        if not control.is_dir() or not _handoff_marker(control, authority):
+            return _response("standby", _utc() + CHECK_PERIOD)
     control.mkdir(mode=0o700, exist_ok=True)
     _private_directory(control)
     with change_lock(control / "locks", "restic-backup", 0):
@@ -856,14 +897,29 @@ def scheduled_backup(state, expected_host, witness_key, *, wait_seconds=120):
             request = None
         last = _record(state / "data-backup.json")
         if request is not None:
-            verified = _record(control / (request["id"] + ".verified.json"))
-            if verified is not None:
-                completed = _record(control / (request["id"] + ".ready.json"))
-                _check_ack(verified, completed, authority)
-                if completed == last:
-                    _finished(control, request)
-                    request = None
-        if request is None and _matches_tenure(last, authority) and _fresh(last, BACKUP_PERIOD):
+            completed = _record(control / (request["id"] + ".ready.json"))
+            if handoff and completed is not None and not _matches_tip(completed, authority):
+                old = control / ("superseded-" + request["id"] + ".json")
+                if old.exists():
+                    raise CirraError("a previous tenure has conflicting private capture records")
+                (control / "request.json").rename(old)
+                sync_directory(control)
+                request = None
+            else:
+                verified = _record(control / (request["id"] + ".verified.json"))
+                if verified is not None:
+                    _check_ack(verified, completed, authority)
+                    if completed == last:
+                        _finished(control, request)
+                        request = None
+        if handoff:
+            if request is None and _matches_tip(last, authority) and _fresh(last):
+                return _response(
+                    "current",
+                    _utc() + CHECK_PERIOD,
+                    snapshot_id=last["snapshot_id"],
+                )
+        elif request is None and _matches_tenure(last, authority) and _fresh(last, BACKUP_PERIOD):
             return _response(
                 "current",
                 _timestamp(last["captured_at"]) + BACKUP_PERIOD,
@@ -879,7 +935,7 @@ def scheduled_backup(state, expected_host, witness_key, *, wait_seconds=120):
             ready = _record(control / (identifier + ".ready.json"))
         if ready is None:
             return _response("waiting_for_worker_capture", _utc() + CHECK_PERIOD)
-        if not _matches_tenure(ready, authority):
+        if not (_matches_tip(ready, authority) if handoff else _matches_tenure(ready, authority)):
             raise CirraError("the worker capture does not match the requested authority")
         if not _fresh(ready):
             # An outage may span the RPO. Request a new point; retain the old record and payload.
