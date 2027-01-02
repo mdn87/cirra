@@ -18,7 +18,11 @@ from cirra.data_authority import (
 from cirra.domain import CirraError, canonical, digest
 from cirra.job_queue import AuditQueue
 from cirra.quorum import QuorumConfig
-from cirra.worker import _archive_matches_authority, _FailbackAdvertiser
+from cirra.worker import (
+    _archive_matches_authority,
+    _FailbackAdvertiser,
+    _needs_standby_epoch_sync,
+)
 
 
 def configured_host(
@@ -322,6 +326,32 @@ def test_archive_matches_authority_gates_frozen_tip_and_epoch(tmp_path):
     receipt.write_text(json.dumps({"host": host_a, "epoch": epoch_1, "tip": tip_new}))
     assert _archive_matches_authority(
         archive, {"host": host_a, "epoch": epoch_1, "tip": tip_new, "target": "b" * 64}
+    )
+
+
+def test_standby_epoch_sync_triggers_once_per_new_active_epoch(tmp_path):
+    host_a, host_b = "a" * 64, "b" * 64
+    epoch_1, epoch_2 = "1" * 64, "2" * 64
+    tip_1 = "3" * 64
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "data-authority.json").write_text(
+        json.dumps({"host": host_b, "epoch": epoch_1, "tip": tip_1, "target": None})
+    )
+    # Different host/epoch while active host is unfrozen requires one-time standby resync.
+    assert _needs_standby_epoch_sync(
+        state, {"host": host_a, "epoch": epoch_2, "tip": tip_1, "target": None}
+    )
+    # Never resync during a frozen handoff.
+    assert not _needs_standby_epoch_sync(
+        state, {"host": host_a, "epoch": epoch_2, "tip": tip_1, "target": host_b}
+    )
+    # Once local state matches the active host and epoch, steady-state sync is a no-op.
+    (state / "data-authority.json").write_text(
+        json.dumps({"host": host_a, "epoch": epoch_2, "tip": tip_1, "target": None})
+    )
+    assert not _needs_standby_epoch_sync(
+        state, {"host": host_a, "epoch": epoch_2, "tip": tip_1, "target": None}
     )
 
 
