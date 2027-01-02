@@ -30,6 +30,7 @@ def configured_host(
     soak=300,
     cooldown=1800,
     timeout=1800,
+    recovery_archive=True,
 ):
     root.mkdir(exist_ok=True)
     quorum = SimpleNamespace(
@@ -43,6 +44,7 @@ def configured_host(
             failback_soak_seconds=soak,
             failback_cooldown_seconds=cooldown,
             failback_handoff_timeout_seconds=timeout,
+            recovery_archive=(root / "donor.zip") if recovery_archive else None,
         ),
     )
     return DataAuthority(
@@ -155,11 +157,75 @@ def test_auto_failback_aborts_and_unfreezes_without_touching_manual_freeze(tmp_p
     unfrozen = mac.abort_failback_handoff(cluster)
     assert unfrozen["target"] is None and FAILBACK_HANDOFF not in cluster.values
     assert mac.eligible()
+    # Abort records cooldown backoff so persistent backup faults do not immediately re-freeze.
+    cluster.values[FAILBACK_READY] = canonical(
+        {"host": primary.primary, "epoch": mac_epoch, "ready_since": now - 600}
+    )
+    assert not mac.should_begin_failback()
+    assert primary.failback_target_epoch() is None
+    now += 1800
+    assert mac.should_begin_failback()
 
     # Manual freeze (no FAILBACK_HANDOFF key) is never auto-aborted.
     mac.freeze(cluster, "linux")
     now += 10_000
     assert not mac.should_abort_stale_handoff()
+
+
+def test_preferred_host_without_recovery_archive_or_symlink_never_advertises_failback(
+    tmp_path, monkeypatch
+):
+    now = 1_800_000_000
+    monkeypatch.setattr("cirra.data_authority._stamp", lambda: now)
+    cluster = Quorum()
+    cluster.lease = lambda ttl=None: pytest.fail("should not grant lease without automatic restore")
+    primary_no_archive = configured_host(
+        cluster, tmp_path / "primary", "linux", recovery_archive=False
+    )
+    mac = configured_host(cluster, tmp_path / "mac", "mac")
+    primary_no_archive.initialize(cluster)
+    snapshot(primary_no_archive.root, mac.root, now)
+    mac.activate(cluster)
+
+    assert primary_no_archive.failback_target_epoch() is None
+    adv = _FailbackAdvertiser(cluster)
+    assert adv.tick(primary_no_archive, primary_no_archive.root) is False
+    # Even with recovery_archive configured, a non-symlink directory refuses readiness.
+    primary_with_archive = configured_host(
+        cluster, tmp_path / "primary2", "linux", recovery_archive=True
+    )
+    assert (
+        adv.tick(primary_with_archive, primary_with_archive.root, selector=tmp_path / "primary2")
+        is False
+    )
+
+
+def test_failback_advertiser_renews_lease_during_blocking_install(tmp_path, monkeypatch):
+    now = 1_800_000_000
+    monkeypatch.setattr("cirra.data_authority._stamp", lambda: now)
+    cluster = Quorum()
+    keepalives = threading.Event()
+    calls = []
+    cluster.lease = lambda ttl=None: "77"
+
+    def keepalive(lease_id):
+        calls.append(lease_id)
+        keepalives.set()
+        return 60
+
+    cluster.keepalive = keepalive
+    cluster.revoke = lambda lease_id: None
+    primary = configured_host(cluster, tmp_path / "primary", "linux")
+    mac = configured_host(cluster, tmp_path / "mac", "mac")
+    primary.initialize(cluster)
+    snapshot(primary.root, mac.root, now)
+    mac.activate(cluster)
+
+    adv = _FailbackAdvertiser(cluster)
+    assert adv.tick(primary, primary.root) is True
+    with adv.keeping_alive(interval=0.02):
+        assert keepalives.wait(timeout=1.0)
+    assert "77" in calls
 
 
 def test_failback_advertiser_renews_via_keepalive_and_revokes_on_clear(tmp_path, monkeypatch):

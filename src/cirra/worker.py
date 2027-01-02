@@ -609,10 +609,55 @@ class _FailbackAdvertiser:
             except QuorumUnavailable:
                 pass
 
-    def tick(self, authority, state_root):
+    @contextmanager
+    def keeping_alive(self, *, interval=None):
+        import threading
+
+        from cirra.data_authority import FAILBACK_READY_TTL
+
+        lease_id = self.lease_id
+        if lease_id is None or not hasattr(self.quorum, "keepalive"):
+            yield
+            return
+        wait_seconds = (
+            max(5.0, FAILBACK_READY_TTL / 3.0) if interval is None else max(0.005, float(interval))
+        )
+        done = threading.Event()
+        state = {"expired": False, "next_keepalive": self.next_keepalive}
+
+        def renew():
+            while not done.wait(wait_seconds):
+                try:
+                    ttl = self.quorum.keepalive(lease_id)
+                except QuorumUnavailable:
+                    state["expired"] = True
+                    return
+                if ttl <= 0:
+                    state["expired"] = True
+                    return
+                state["next_keepalive"] = time.monotonic() + max(
+                    5.0, min(ttl, FAILBACK_READY_TTL) / 3.0
+                )
+
+        thread = threading.Thread(target=renew, name="cirra-failback-keepalive", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            done.set()
+            thread.join(timeout=5)
+            if state["expired"]:
+                self.clear()
+            else:
+                self.next_keepalive = state["next_keepalive"]
+
+    def tick(self, authority, state_root, selector=None):
         from cirra.data_authority import FAILBACK_READY, FAILBACK_READY_TTL, _stamp
         from cirra.domain import canonical
 
+        if selector is not None and not selector.is_symlink():
+            self.clear()
+            return False
         disk = shutil.disk_usage(state_root)
         reserve = min(disk.total // 20, 1024**3)
         if disk.free < reserve:
@@ -783,7 +828,7 @@ def run_worker(config, directory, process, *, once=False, stopped=None):
                                         authority.activate_backup(backup_owner)
                                         _capture_backup(config, selected, process, backup_owner)
                         if not once:
-                            advertiser.tick(authority, selected)
+                            advertiser.tick(authority, selected, selector)
                         current_auth = authority._current(shared.quorum)
                         if policy.recovery_archive and authority.expected_donor() is not None:
                             receipt_mtime = _receipt_mtime(policy.recovery_archive)
@@ -795,12 +840,13 @@ def run_worker(config, directory, process, *, once=False, stopped=None):
                             ):
                                 next_restore = time.monotonic() + 30
                                 try:
-                                    install(
-                                        config,
-                                        selector,
-                                        process.credential,
-                                        policy.recovery_archive,
-                                    )
+                                    with advertiser.keeping_alive():
+                                        install(
+                                            config,
+                                            selector,
+                                            process.credential,
+                                            policy.recovery_archive,
+                                        )
                                     if selector.resolve(strict=True) != selected:
                                         continue
                                 except (CirraError, OSError, ValueError) as exc:
@@ -845,7 +891,7 @@ def run_worker(config, directory, process, *, once=False, stopped=None):
                     continue
                 if once:
                     raise QuorumUnavailable("another worker owns this cluster")
-                advertiser.tick(authority, selected)
+                advertiser.tick(authority, selected, selector)
                 pacer.emit(queue, state="standby")
             except QuorumUnavailable:
                 if once:

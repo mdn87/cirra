@@ -261,7 +261,11 @@ class DataAuthority:
 
     def failback_target_epoch(self, now=None):
         """Return the active secondary epoch when preferred primary should advertise readiness."""
-        if not self._auto_failback_enabled() or self.host != self.primary:
+        if (
+            not self._auto_failback_enabled()
+            or self.host != self.primary
+            or getattr(self.config, "recovery_archive", None) is None
+        ):
             return None
         current = self._current(self.quorum)
         if not current or current["host"] != self.secondary:
@@ -399,7 +403,7 @@ class DataAuthority:
             return False
         return self.handoff_timed_out_or_target_gone(handoff, now=now)
 
-    def abort_failback_handoff(self, owner):
+    def abort_failback_handoff(self, owner, *, now=None):
         """Atomically unfreeze an automatic failback handoff back to this untouched secondary."""
         if self.host != self.secondary:
             raise CirraError("only the frozen secondary host can abort automatic failback")
@@ -413,14 +417,27 @@ class DataAuthority:
         ):
             raise QuorumUnavailable("failback handoff is no longer active on this host")
         self._finish_local(current)
+        now = _stamp() if now is None else now
         unfrozen = {
             **current,
             "tip": self._token(),
             "session": digest(["private-session", owner.token]),
             "target": None,
         }
+        # Record cooldown backoff so persistent backup/network faults do not immediately re-freeze.
+        backoff = {
+            "at": now,
+            "epoch": current["epoch"],
+            "from_epoch": current["epoch"],
+        }
         deletes = (FAILBACK_HANDOFF,) if owner.get(FAILBACK_HANDOFF) is not None else ()
-        self._commit(owner, current, unfrozen, deletes=deletes)
+        self._commit(
+            owner,
+            current,
+            unfrozen,
+            extra_puts={FAILBACK_LAST: canonical(backoff)},
+            deletes=deletes,
+        )
         return unfrozen
 
     def failback_status(self):
