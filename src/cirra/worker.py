@@ -609,6 +609,11 @@ class _FailbackAdvertiser:
             except QuorumUnavailable:
                 pass
 
+    def sleep_seconds(self, poll_seconds):
+        if self.lease_id is None:
+            return poll_seconds
+        return min(poll_seconds, max(1.0, self.next_keepalive - time.monotonic()))
+
     @contextmanager
     def keeping_alive(self, *, interval=None):
         import threading
@@ -866,7 +871,7 @@ def run_worker(config, directory, process, *, once=False, stopped=None):
                             raise QuorumUnavailable(
                                 "this worker needs a verified current private state"
                             )
-                        stopped.wait(config.poll_seconds)
+                        stopped.wait(advertiser.sleep_seconds(config.poll_seconds))
                         continue
                     owner = shared.quorum.acquire()
                 if owner is not None:
@@ -897,7 +902,7 @@ def run_worker(config, directory, process, *, once=False, stopped=None):
                 if once:
                     raise
                 pacer.emit(queue, state="waiting_for_quorum")
-            stopped.wait(config.poll_seconds)
+            stopped.wait(advertiser.sleep_seconds(config.poll_seconds))
         return None
     finally:
         advertiser.clear()

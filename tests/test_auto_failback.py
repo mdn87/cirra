@@ -244,7 +244,9 @@ def test_failback_advertiser_renews_via_keepalive_and_revokes_on_clear(tmp_path,
     mac.activate(cluster)
 
     adv = _FailbackAdvertiser(cluster)
+    assert adv.sleep_seconds(60) == 60
     assert adv.tick(primary, primary.root) is True
+    assert adv.sleep_seconds(60) <= 20.5
     assert FAILBACK_READY in cluster.values
     assert events == [("lease", 60)]
     # Second tick inside keepalive window performs zero quorum mutations.
