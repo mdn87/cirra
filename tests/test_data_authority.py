@@ -18,11 +18,13 @@ class Quorum:
     def get(self, key):
         return self.values.get(key)
 
-    def compare(self, checks, puts):
+    def compare(self, checks, puts, *, deletes=(), leases=None):
         if any(self.values.get(key) != value for key, value in checks.items()):
             return False
         self.values.update(puts)
-        if self.lose_reply and puts:
+        for key in deletes:
+            self.values.pop(key, None)
+        if self.lose_reply and (puts or deletes):
             self.lose_reply = False
             raise QuorumUnavailable("reply lost")
         return True
@@ -79,12 +81,14 @@ def test_verified_promotion_and_final_reverse_transfer(tmp_path, monkeypatch):
     now -= 10
     mac.activate(cluster)
     assert mac.eligible() and not mac.accepts_restore() and not primary.eligible()
-    assert primary.expected_donor() is None
+    # Symmetric replication: returning primary refreshes from active standby,
+    # while stale pre-outage primary state remains strictly ineligible.
+    assert primary.expected_donor() == mac.host
     with pytest.raises(QuorumUnavailable):
         primary.activate(cluster)
     early = data_host(cluster, tmp_path / "early-linux", "linux")
     snapshot(mac.root, early.root, now)
-    assert not early.eligible()
+    assert early.eligible() and early.accepts_restore()
     now += 11
     assert not mac.eligible()
     # The donor's old backup cannot extend a new host's recovery deadline.
@@ -94,6 +98,7 @@ def test_verified_promotion_and_final_reverse_transfer(tmp_path, monkeypatch):
     assert mac.eligible()
     mac.freeze(cluster, "linux")
     assert primary.expected_donor() == mac.host
+    # Once frozen to an exact handoff tip, an earlier pre-freeze snapshot is refused.
     assert not mac.eligible() and not early.eligible()
     destination = data_host(cluster, tmp_path / "recovered-primary", "linux")
     snapshot(mac.root, destination.root, now)

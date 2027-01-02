@@ -249,6 +249,7 @@ def coordination_control(config, directory, credential, target=None):
             "publishing_lease_held": inbox.quorum.get(OWNER_KEY) is not None,
             "private_state_eligible": authority.eligible(),
             "expected_donor": authority.expected_donor(),
+            "failback": authority.failback_status(),
         }
     if target not in {policy.preferred_node, policy.standby_node} - {policy.node}:
         raise CirraError("the transfer target must be the other enrolled data host")

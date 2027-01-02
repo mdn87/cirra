@@ -57,6 +57,10 @@ class QuorumConfig:
     lease_seconds: int
     recovery_archive: Path | None = None
     transfer_witness_env: str | None = None
+    auto_failback: bool = True
+    failback_soak_seconds: int = 300
+    failback_cooldown_seconds: int = 1800
+    failback_handoff_timeout_seconds: int = 1800
 
     @classmethod
     def load(cls, root, data):
@@ -76,7 +80,15 @@ class QuorumConfig:
                 "preferred_node",
                 "standby_node",
             ],
-            ["lease_seconds", "recovery_archive", "transfer_witness_env"],
+            [
+                "lease_seconds",
+                "recovery_archive",
+                "transfer_witness_env",
+                "auto_failback",
+                "failback_soak_seconds",
+                "failback_cooldown_seconds",
+                "failback_handoff_timeout_seconds",
+            ],
             label="coordination",
         )
         urls = data["endpoints"]
@@ -114,6 +126,9 @@ class QuorumConfig:
         cluster = string(data["cluster_id"], "etcd decimal cluster ID", 20)
         if not re.fullmatch(r"[1-9][0-9]{0,19}", cluster) or int(cluster) >= 2**64:
             raise CirraError("invalid etcd decimal cluster ID")
+        auto_failback = data.get("auto_failback", True)
+        if type(auto_failback) is not bool:
+            raise CirraError("coordination auto_failback must be a boolean")
         return cls(
             tuple(endpoints),
             data["namespace"],
@@ -126,6 +141,28 @@ class QuorumConfig:
             number(data.get("lease_seconds", 15), "ownership TTL", 5, 120, integral=True),
             local_path(root, data["recovery_archive"]) if "recovery_archive" in data else None,
             env_name(data["transfer_witness_env"]) if "transfer_witness_env" in data else None,
+            auto_failback,
+            number(
+                data.get("failback_soak_seconds", 300),
+                "failback stability soak",
+                0,
+                86400,
+                integral=True,
+            ),
+            number(
+                data.get("failback_cooldown_seconds", 1800),
+                "failback cooldown",
+                0,
+                86400,
+                integral=True,
+            ),
+            number(
+                data.get("failback_handoff_timeout_seconds", 1800),
+                "failback handoff timeout",
+                30,
+                7200,
+                integral=True,
+            ),
         )
 
 
@@ -263,8 +300,9 @@ class Quorum:
         result = self.call("kv/txn", {"compare": compare, "success": changes})
         return result.get("succeeded") is True
 
-    def lease(self):
-        result = self.call("lease/grant", {"TTL": str(self.config.lease_seconds)})
+    def lease(self, ttl=None):
+        effective = self.config.lease_seconds if ttl is None else ttl
+        result = self.call("lease/grant", {"TTL": str(effective)})
         lease = str(result.get("ID", ""))
         if not re.fullmatch(r"[1-9][0-9]*", lease):
             raise QuorumUnavailable("voter returned an invalid lease")

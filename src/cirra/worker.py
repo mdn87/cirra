@@ -3,6 +3,7 @@
 import json
 import os
 import random
+import shutil
 import time
 import uuid
 from contextlib import contextmanager
@@ -52,6 +53,7 @@ MAX_PREFLIGHT_FAILURES = 6
 HEARTBEAT_INTERVAL_SECONDS = 30
 OBSERVER_RETENTION_DAYS = 7
 OBSERVER_PRUNE_INTERVAL_SECONDS = 86400
+_HANDOFF_RELEASED = object()
 
 
 @contextmanager
@@ -587,12 +589,164 @@ def work_once(config, queue, process):
     return job
 
 
+class _FailbackAdvertiser:
+    """Keep a leased readiness record in quorum while preferred_node is in standby."""
+
+    def __init__(self, quorum):
+        self.quorum = quorum
+        self.lease_id = None
+        self.epoch = None
+        self.next_keepalive = 0.0
+
+    def clear(self):
+        lease_id = self.lease_id
+        self.lease_id = None
+        self.epoch = None
+        self.next_keepalive = 0.0
+        if lease_id is not None and hasattr(self.quorum, "revoke"):
+            try:
+                self.quorum.revoke(lease_id)
+            except QuorumUnavailable:
+                pass
+
+    def sleep_seconds(self, poll_seconds):
+        if self.lease_id is None:
+            return poll_seconds
+        return min(poll_seconds, max(1.0, self.next_keepalive - time.monotonic()))
+
+    @contextmanager
+    def keeping_alive(self, *, interval=None):
+        import threading
+
+        from cirra.data_authority import FAILBACK_READY_TTL
+
+        lease_id = self.lease_id
+        if lease_id is None or not hasattr(self.quorum, "keepalive"):
+            yield
+            return
+        wait_seconds = (
+            max(5.0, FAILBACK_READY_TTL / 3.0) if interval is None else max(0.005, float(interval))
+        )
+        done = threading.Event()
+        state = {"expired": False, "next_keepalive": self.next_keepalive}
+
+        def renew():
+            while not done.wait(wait_seconds):
+                try:
+                    ttl = self.quorum.keepalive(lease_id)
+                except QuorumUnavailable:
+                    state["expired"] = True
+                    return
+                if ttl <= 0:
+                    state["expired"] = True
+                    return
+                state["next_keepalive"] = time.monotonic() + max(
+                    5.0, min(ttl, FAILBACK_READY_TTL) / 3.0
+                )
+
+        thread = threading.Thread(target=renew, name="cirra-failback-keepalive", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            done.set()
+            thread.join(timeout=5)
+            if state["expired"]:
+                self.clear()
+            else:
+                self.next_keepalive = state["next_keepalive"]
+
+    def tick(self, authority, state_root, selector=None):
+        from cirra.data_authority import FAILBACK_READY, FAILBACK_READY_TTL, _stamp
+        from cirra.domain import canonical
+
+        if selector is not None and not selector.is_symlink():
+            self.clear()
+            return False
+        disk = shutil.disk_usage(state_root)
+        reserve = min(disk.total // 20, 1024**3)
+        if disk.free < reserve:
+            self.clear()
+            return False
+        target_epoch = authority.failback_target_epoch()
+        if target_epoch is None:
+            self.clear()
+            return False
+        now_mono = time.monotonic()
+        if self.lease_id is not None and self.epoch == target_epoch:
+            if now_mono < self.next_keepalive:
+                return True
+            if hasattr(self.quorum, "keepalive"):
+                try:
+                    ttl = self.quorum.keepalive(self.lease_id)
+                except QuorumUnavailable:
+                    self.clear()
+                    return False
+                if ttl > 0:
+                    self.next_keepalive = now_mono + max(5.0, min(ttl, FAILBACK_READY_TTL) / 3.0)
+                    return True
+            self.clear()
+        self.clear()
+        if not hasattr(self.quorum, "lease"):
+            return False
+        lease_id = self.quorum.lease(ttl=FAILBACK_READY_TTL)
+        record = {
+            "host": authority.primary,
+            "epoch": target_epoch,
+            "ready_since": _stamp(),
+        }
+        existing = self.quorum.get(FAILBACK_READY)
+        if not self.quorum.compare(
+            {FAILBACK_READY: existing},
+            {FAILBACK_READY: canonical(record)},
+            leases={FAILBACK_READY: lease_id},
+        ):
+            try:
+                if hasattr(self.quorum, "revoke"):
+                    self.quorum.revoke(lease_id)
+            except QuorumUnavailable:
+                pass
+            return False
+        self.lease_id = lease_id
+        self.epoch = target_epoch
+        self.next_keepalive = now_mono + FAILBACK_READY_TTL / 3.0
+        return True
+
+
+def _archive_matches_authority(archive, current):
+    """Skip pointless 850 MB re-extractions when donor.zip.receipt.json does not match quorum."""
+    if current is None:
+        return False
+    metadata = archive.with_name(archive.name + ".receipt.json")
+    try:
+        receipt = json.loads(metadata.read_bytes())
+    except FileNotFoundError:
+        return True  # Manual archive without sidecar receipt.
+    except (OSError, ValueError):
+        return False
+    if not isinstance(receipt, dict):
+        return False
+    if receipt.get("host") != current["host"] or receipt.get("epoch") != current["epoch"]:
+        return False
+    if current["target"] is not None:
+        return receipt.get("tip") == current["tip"]
+    return True
+
+
+def _receipt_mtime(archive):
+    metadata = archive.with_name(archive.name + ".receipt.json")
+    try:
+        return metadata.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
 def run_worker(config, directory, process, *, once=False, stopped=None):
     import threading
 
     from cirra.coordination import connect
     from cirra.data_authority import DataAuthority
-    from cirra.private_transfer import capture_pending
+    from cirra.private_transfer import capture_pending, clear_handoff_backup_needed
     from cirra.quorum import OWNER_KEY, QuorumUnavailable
     from cirra.standby_install import install
 
@@ -606,90 +760,164 @@ def run_worker(config, directory, process, *, once=False, stopped=None):
     policy = shared.quorum.config
     authority = DataAuthority(shared)
     pacer = _HeartbeatPacer()
+    advertiser = _FailbackAdvertiser(shared.quorum)
     next_restore = 0
+    last_receipt_mtime = None
     if policy.recovery_archive is not None and not selector.is_symlink():
         raise CirraError("automatic private restore requires a managed state-directory symlink")
     if not once and policy.node != policy.preferred_node:
         stopped.wait(min(5, policy.lease_seconds / 3))
-    while not stopped.is_set():
-        try:
-            selected = selector.resolve(strict=True)
-            if selected != queue.directory.parent:
-                if not hasattr(process, "for_directory"):
-                    raise CirraError("this processor cannot follow an installed private restore")
-                process = process.for_directory(selected)
-                shared = connect(config, selected, process.credential)
-                queue = shared.queue
-                queue.shared_inbox = shared
-                authority = DataAuthority(shared)
-            shared.check()
-            owner = None
-            if shared.quorum.get(OWNER_KEY) is None:
-                if not authority.eligible():
-                    if capture_pending(selected) and authority.can_recover_backup():
-                        backup_owner = shared.quorum.acquire()
-                        if backup_owner is not None:
-                            with (
-                                backup_owner.maintaining(),
-                                change_lock(queue.directory / "locks", "worker", 0),
-                            ):
-                                if selector.resolve(strict=True) == selected:
-                                    authority.activate_backup(backup_owner)
-                                    _capture_backup(config, selected, process, backup_owner)
-                    if (
-                        policy.recovery_archive
-                        and time.monotonic() >= next_restore
-                        and authority.expected_donor() is not None
-                    ):
-                        next_restore = time.monotonic() + 30
-                        try:
-                            install(config, selector, process.credential, policy.recovery_archive)
-                            if selector.resolve(strict=True) != selected:
-                                continue
-                        except (CirraError, OSError, ValueError) as exc:
-                            print(
-                                json.dumps(
-                                    {
-                                        "level": "warning",
-                                        "operation": "install_private_restore",
-                                        "type": type(exc).__name__,
-                                        "observed_at": utc_now(),
-                                    }
-                                ),
-                                flush=True,
-                            )
-                    pacer.emit(queue, state="waiting_for_private_state")
-                    if once:
-                        raise QuorumUnavailable(
-                            "this worker needs a verified current private state"
+    try:
+        while not stopped.is_set():
+            try:
+                selected = selector.resolve(strict=True)
+                if selected != queue.directory.parent:
+                    if not hasattr(process, "for_directory"):
+                        raise CirraError(
+                            "this processor cannot follow an installed private restore"
                         )
-                    stopped.wait(config.poll_seconds)
+                    process = process.for_directory(selected)
+                    shared = connect(config, selected, process.credential)
+                    queue = shared.queue
+                    queue.shared_inbox = shared
+                    authority = DataAuthority(shared)
+                    advertiser.quorum = shared.quorum
+                shared.check()
+                owner = None
+                if shared.quorum.get(OWNER_KEY) is None:
+                    if not authority.eligible():
+                        if authority.should_abort_stale_handoff():
+                            abort_owner = shared.quorum.acquire()
+                            if abort_owner is not None:
+                                pacer.invalidate()
+                                with abort_owner.maintaining():
+                                    with change_lock(queue.directory / "locks", "worker", 0):
+                                        if selector.resolve(strict=True) == selected:
+                                            clear_handoff_backup_needed(selected)
+                                            authority.abort_failback_handoff(abort_owner)
+                                            print(
+                                                json.dumps(
+                                                    {
+                                                        "level": "warning",
+                                                        "operation": "auto_failback",
+                                                        "phase": "recovered_aborted_handoff",
+                                                        "observed_at": utc_now(),
+                                                    }
+                                                ),
+                                                flush=True,
+                                            )
+                                    outcome = _work_as_owner(
+                                        config,
+                                        queue,
+                                        process,
+                                        once,
+                                        stopped,
+                                        shared,
+                                        abort_owner,
+                                        authority,
+                                        selector,
+                                    )
+                                    if outcome is not _HANDOFF_RELEASED:
+                                        return outcome
+                                pacer.invalidate()
+                                stopped.wait(min(5, config.poll_seconds))
+                                continue
+                        if capture_pending(selected) and authority.can_recover_backup():
+                            backup_owner = shared.quorum.acquire()
+                            if backup_owner is not None:
+                                with (
+                                    backup_owner.maintaining(),
+                                    change_lock(queue.directory / "locks", "worker", 0),
+                                ):
+                                    if selector.resolve(strict=True) == selected:
+                                        authority.activate_backup(backup_owner)
+                                        _capture_backup(config, selected, process, backup_owner)
+                        if not once:
+                            advertiser.tick(authority, selected, selector)
+                        current_auth = authority._current(shared.quorum)
+                        if policy.recovery_archive and authority.expected_donor() is not None:
+                            receipt_mtime = _receipt_mtime(policy.recovery_archive)
+                            if receipt_mtime != last_receipt_mtime:
+                                last_receipt_mtime = receipt_mtime
+                                next_restore = 0
+                            if time.monotonic() >= next_restore and _archive_matches_authority(
+                                policy.recovery_archive, current_auth
+                            ):
+                                next_restore = time.monotonic() + 30
+                                try:
+                                    with advertiser.keeping_alive():
+                                        install(
+                                            config,
+                                            selector,
+                                            process.credential,
+                                            policy.recovery_archive,
+                                        )
+                                    if selector.resolve(strict=True) != selected:
+                                        continue
+                                except (CirraError, OSError, ValueError) as exc:
+                                    print(
+                                        json.dumps(
+                                            {
+                                                "level": "warning",
+                                                "operation": "install_private_restore",
+                                                "type": type(exc).__name__,
+                                                "observed_at": utc_now(),
+                                            }
+                                        ),
+                                        flush=True,
+                                    )
+                        pacer.emit(queue, state="waiting_for_private_state")
+                        if once:
+                            raise QuorumUnavailable(
+                                "this worker needs a verified current private state"
+                            )
+                        stopped.wait(advertiser.sleep_seconds(config.poll_seconds))
+                        continue
+                    owner = shared.quorum.acquire()
+                if owner is not None:
+                    advertiser.clear()
+                    pacer.invalidate()
+                    with owner.maintaining():
+                        outcome = _work_as_owner(
+                            config,
+                            queue,
+                            process,
+                            once,
+                            stopped,
+                            shared,
+                            owner,
+                            authority,
+                            selector,
+                        )
+                        if outcome is not _HANDOFF_RELEASED:
+                            return outcome
+                    pacer.invalidate()
+                    stopped.wait(min(5, config.poll_seconds))
                     continue
-                owner = shared.quorum.acquire()
-            if owner is not None:
-                pacer.invalidate()
-                with owner.maintaining():
-                    return _work_as_owner(
-                        config, queue, process, once, stopped, shared, owner, authority, selector
-                    )
-            if once:
-                raise QuorumUnavailable("another worker owns this cluster")
-            pacer.emit(queue, state="standby")
-        except QuorumUnavailable:
-            if once:
-                raise
-            pacer.emit(queue, state="waiting_for_quorum")
-        stopped.wait(config.poll_seconds)
-    return None
+                if once:
+                    raise QuorumUnavailable("another worker owns this cluster")
+                advertiser.tick(authority, selected, selector)
+                pacer.emit(queue, state="standby")
+            except QuorumUnavailable:
+                if once:
+                    raise
+                pacer.emit(queue, state="waiting_for_quorum")
+            stopped.wait(advertiser.sleep_seconds(config.poll_seconds))
+        return None
+    finally:
+        advertiser.clear()
 
 
-def _capture_backup(config, directory, process, owner):
+def _capture_backup(config, directory, process, owner, *, allow_frozen=False):
     from cirra.private_transfer import capture_requested, configured_witness
     from cirra.quorum import QuorumUnavailable
 
     try:
         capture_requested(
-            directory, owner, witness_key=lambda: configured_witness(config, process.credential)
+            directory,
+            owner,
+            witness_key=lambda: configured_witness(config, process.credential),
+            allow_frozen=allow_frozen,
         )
     except QuorumUnavailable:
         raise
@@ -705,6 +933,67 @@ def _capture_backup(config, directory, process, owner):
             ),
             flush=True,
         )
+
+
+def _perform_failback_handoff(config, queue, process, owner, authority, pacer, stopped):
+    """Gracefully freeze, capture and verify the exact frozen tip off-host, then release."""
+    from cirra.private_transfer import clear_handoff_backup_needed, mark_handoff_backup_needed
+
+    root = queue.directory.parent
+    handoff = authority.begin_failback_handoff(owner)
+    mark_handoff_backup_needed(root, handoff)
+    print(
+        json.dumps(
+            {
+                "level": "info",
+                "operation": "auto_failback",
+                "phase": "frozen_waiting_backup",
+                "deadline": handoff["deadline"],
+                "observed_at": utc_now(),
+            }
+        ),
+        flush=True,
+    )
+    try:
+        while not stopped.is_set():
+            owner.compare({}, {})
+            pacer.emit(queue)
+            _capture_backup(config, root, process, owner, allow_frozen=True)
+            if authority.handoff_backup_complete():
+                clear_handoff_backup_needed(root)
+                authority.mark_failback_backup_ready(owner)
+                print(
+                    json.dumps(
+                        {
+                            "level": "info",
+                            "operation": "auto_failback",
+                            "phase": "released",
+                            "observed_at": utc_now(),
+                        }
+                    ),
+                    flush=True,
+                )
+                return _HANDOFF_RELEASED
+            if authority.handoff_timed_out_or_target_gone(handoff):
+                clear_handoff_backup_needed(root)
+                authority.abort_failback_handoff(owner)
+                print(
+                    json.dumps(
+                        {
+                            "level": "warning",
+                            "operation": "auto_failback",
+                            "phase": "aborted",
+                            "observed_at": utc_now(),
+                        }
+                    ),
+                    flush=True,
+                )
+                return None
+            stopped.wait(min(1.0, config.poll_seconds))
+        return None
+    finally:
+        if stopped.is_set():
+            clear_handoff_backup_needed(root)
 
 
 def _work_as_owner(
@@ -871,4 +1160,10 @@ def _work_as_owner(
             if once:
                 return job
             if not job and not audit_job:
+                if authority is not None and authority.should_begin_failback():
+                    outcome = _perform_failback_handoff(
+                        config, queue, process, owner, authority, pacer, stopped
+                    )
+                    if outcome is _HANDOFF_RELEASED:
+                        return _HANDOFF_RELEASED
                 stopped.wait(config.poll_seconds)
