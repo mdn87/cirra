@@ -34,7 +34,7 @@ launchctl bootstrap "gui/$(id -u)" "$job"
 launchctl print "gui/$(id -u)/foo.newman.cirra-private-backup"
 ```
 
-The job runs at load and checks every 15 minutes while this login session is active. It emits `status` and a UTC `next_check`. A passive host reports `standby`. A current source reports the next six-hour capture deadline. `waiting_for_worker_capture` and `waiting_for_worker_receipt` identify the unfinished step and retry on the next launch. Repository or verification failures exit nonzero and preserve the previous verified recovery point. Direct access to Nodens and the witness credential must be available locally before relying on Mac-originated backups.
+The job runs at load and checks periodically while this login session is active. It emits `status` and a UTC `next_check`. A passive host (or an offline manual freeze without an automatic failback handoff) reports `standby`. During an automatic failback handoff, the active worker writes `.private-transfer/handoff-needed.json` so the next scheduled backup captures and verifies the exact frozen tip off-host without expanding worker credentials. A current source reports the next six-hour capture deadline. `waiting_for_worker_capture` and `waiting_for_worker_receipt` identify the unfinished step and retry on the next launch. Repository or verification failures exit nonzero and preserve the previous verified recovery point. Direct access to Nodens and the witness credential must be available locally before relying on Mac-originated backups.
 
 ## Fetch or transfer a recovery point
 
