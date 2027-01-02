@@ -8,6 +8,7 @@ from cirra.api_reviewer import (
     PROVIDER_PROTOCOLS,
     AllTiersUnavailable,
     ChainApiReviewer,
+    api_instructions,
 )
 from cirra.config import API_REVIEWERS, AUTOMATIC_REVIEWERS
 from cirra.domain import CirraError, digest
@@ -57,7 +58,7 @@ def analysis_identity(provider, config):
             "prompt_digest": digest(
                 {
                     "wire_schema_version": WIRE_SCHEMA_VERSION,
-                    "instructions": dispatch.instructions(config),
+                    "instructions": api_instructions(config),
                     "chain": chain,
                 }
             ),

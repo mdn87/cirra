@@ -7,7 +7,10 @@ import json
 import os
 import plistlib
 import runpy
+import socket
 import subprocess
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1075,6 +1078,81 @@ def test_deploy_ha_mac_runtime_manifests_accepts_v1_and_v2_grant_sets(tmp_path):
     bad_8 = v1_worker + [{"env": "CIRRA_ANTHROPIC_API_KEY", "secret_id": "id-anthropic"}]
     with pytest.raises(ValueError, match="unexpected native Cirra grant set"):
         mac_runtime_manifests(make_layout(tmp_path / "bad8", bad_8), {}, installed=True)
+
+    # 9 IDs without the two explicit reviewer API key env names rejected
+    bad_9 = v1_worker + [
+        {"env": "UNRELATED_SECRET_A", "secret_id": "id-extra-a"},
+        {"env": "UNRELATED_SECRET_B", "secret_id": "id-extra-b"},
+    ]
+    with pytest.raises(ValueError, match="unexpected native Cirra grant set"):
+        mac_runtime_manifests(make_layout(tmp_path / "bad9", bad_9), {}, installed=True)
+
+
+def test_api_instructions_include_configured_max_findings(inputs, policy_data):
+    from cirra.api_reviewer import api_instructions
+
+    for limit in (0, 1, 30):
+        doc = _api_policy(policy_data, kind="anthropic_api", model="claude-sonnet-5-5")
+        doc["reviewer"].pop("merge_gate")
+        doc["limits"]["max_findings"] = limit
+        _, config = inputs(policy=doc)
+        text = api_instructions(config)
+        assert f"at most {limit} findings" in text
+        assert "at most 100 notes" in text
+
+
+def test_slow_drip_response_respects_absolute_deadline(inputs, policy_data):
+    from cirra.api_reviewer import _post_json
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    stop = threading.Event()
+
+    def serve():
+        try:
+            conn, _ = server.accept()
+            with conn:
+                conn.settimeout(2.0)
+                conn.recv(4096)
+                # Send HTTP 200 header with Content-Length: 50, then trickle 1 byte every 0.04s
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n")
+                for _ in range(50):
+                    if stop.is_set():
+                        break
+                    try:
+                        conn.sendall(b"x")
+                    except OSError:
+                        break
+                    stop.wait(0.04)
+        except OSError:
+            pass
+        finally:
+            server.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        started = time.monotonic()
+        deadline = started + 0.15
+        with pytest.raises(TimeoutError):
+            _post_json(
+                "anthropic_api",
+                PROVIDER_ENDPOINTS["anthropic_api"],
+                {"content-type": "application/json"},
+                b"{}",
+                deadline=deadline,
+                max_wire_bytes=65536,
+                connection_factory=lambda _h, _p, _d: http.client.HTTPConnection(
+                    "127.0.0.1", port, timeout=1.0
+                ),
+            )
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.7, f"slow-drip response exceeded absolute deadline ({elapsed:.3f}s)"
+    finally:
+        stop.set()
+        thread.join(timeout=2.0)
 
 
 def test_cli_api_review_succeeds_with_opt_in_flag(

@@ -87,7 +87,7 @@ class ServiceConfig:
 
 
 def intake_policy_digest(item, directory, policy):
-    """Retain admission identity across observer-pin or automatic-reviewer backend upgrades.
+    """Retain admission identity across observer-pin or automatic-reviewer execution upgrades.
 
     The retained policy is operator-owned configuration. Repositories, CI mode,
     limits, merge_gate settings, and audit settings must remain identical; route
@@ -122,7 +122,7 @@ def intake_policy_digest(item, directory, policy):
         documents.append(data)
     if documents[0] != documents[1]:
         raise CirraError(
-            "intake compatibility permits only observer pin or reviewer backend changes"
+            "intake compatibility permits only observer pin or automatic reviewer execution changes"
         )
     return baseline.digest
 

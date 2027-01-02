@@ -36,6 +36,17 @@ PROVIDER_PROTOCOLS = {
 }
 
 
+def api_instructions(config):
+    """Trusted system instructions including local validation bounds omitted from wire schema."""
+    return (
+        f"{instructions(config)} "
+        f"Return at most {config.max_findings} findings and at most 100 notes. "
+        "Keep each finding title under 300 characters and each evidence or note under 4000 "
+        "characters. Every finding's start_line and end_line must be positive integers "
+        "(end_line >= start_line) within the exact captured line numbers of the chosen diff side."
+    )
+
+
 @dataclass(frozen=True)
 class ModelPricing:
     input_per_mtok_usd: float
@@ -239,7 +250,22 @@ def _default_connection(host, port, deadline):
     return _BoundedHTTPSConnection(host, port, context=context, deadline=deadline)
 
 
-def _read_framed_response(response, deadline, max_wire_bytes):
+def _abort_connection(conn, timed_out):
+    """Forcibly unblock any in-flight socket write, header parse, or body read on deadline."""
+    timed_out.set()
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _read_framed_response(response, deadline, max_wire_bytes, *, timed_out=None):
     """Read response body under strict framing and byte caps; return (body_bytes, well_framed)."""
     cl_headers = [v.strip() for v in response.headers.get_all("Content-Length") or []]
     te_headers = [v.strip().lower() for v in response.headers.get_all("Transfer-Encoding") or []]
@@ -262,21 +288,30 @@ def _read_framed_response(response, deadline, max_wire_bytes):
         well_framed = True
 
     chunks = bytearray()
+    reader = getattr(response, "read1", response.read)
     try:
         while True:
+            if timed_out is not None and timed_out.is_set():
+                raise TimeoutError("reviewer deadline exceeded")
             left = _remaining(deadline)
             if response.fp is not None and hasattr(response.fp, "raw"):
                 sock = getattr(response.fp.raw, "_sock", None)
                 if sock is not None:
                     sock.settimeout(left)
-            piece = response.read(min(CHUNK_SIZE, max_wire_bytes - len(chunks) + 1))
+            piece = reader(min(CHUNK_SIZE, max_wire_bytes - len(chunks) + 1))
+            if timed_out is not None and timed_out.is_set():
+                raise TimeoutError("reviewer deadline exceeded")
             if not piece:
                 break
             chunks.extend(piece)
             if len(chunks) > max_wire_bytes:
                 raise CirraError("reviewer response exceeds maximum wire byte limit")
     except http.client.IncompleteRead as exc:
+        if timed_out is not None and timed_out.is_set():
+            raise TimeoutError("reviewer deadline exceeded") from None
         raise CirraError("incomplete chunked response from reviewer endpoint") from exc
+    if timed_out is not None and timed_out.is_set():
+        raise TimeoutError("reviewer deadline exceeded")
     if expected_length is not None and len(chunks) != expected_length:
         raise CirraError("truncated response body from reviewer endpoint")
     return bytes(chunks), well_framed
@@ -340,6 +375,8 @@ def _post_json(
     factory = connection_factory or _default_connection
     conn = factory(parsed.hostname, port, deadline)
     transmitted = False
+    timed_out = threading.Event()
+    timer = None
     try:
         try:
             conn.connect()
@@ -354,6 +391,9 @@ def _post_json(
         left = _remaining(deadline)
         if getattr(conn, "sock", None) is not None:
             conn.sock.settimeout(left)
+        timer = threading.Timer(left, _abort_connection, args=(conn, timed_out))
+        timer.daemon = True
+        timer.start()
         transmitted = True
         req_headers = {
             "Host": parsed.netloc,
@@ -369,7 +409,9 @@ def _post_json(
         status = response.status
         if 300 <= status < 400:
             raise CirraError(f"unexpected HTTP redirect ({status}) from reviewer endpoint")
-        body, well_framed = _read_framed_response(response, deadline, max_wire_bytes)
+        body, well_framed = _read_framed_response(
+            response, deadline, max_wire_bytes, timed_out=timed_out
+        )
         if status == 200:
             return body
         _classify_rejection(kind, status, body, well_framed)
@@ -377,14 +419,20 @@ def _post_json(
     except (PreCallUnavailable, DefinitiveProviderRejection, QuorumUnavailable, TimeoutError):
         raise
     except CirraError:
+        if timed_out.is_set():
+            raise TimeoutError("reviewer deadline exceeded") from None
         raise
     except Exception as exc:
+        if timed_out.is_set():
+            raise TimeoutError("reviewer deadline exceeded") from None
         if not transmitted:
             raise PreCallUnavailable(
                 "pre_send_error", "reviewer request failed before send"
             ) from exc
         raise CirraError("reviewer HTTPS call failed after transmission") from exc
     finally:
+        if timer is not None:
+            timer.cancel()
         try:
             conn.close()
         except Exception:
@@ -507,7 +555,7 @@ class ChainApiReviewer:
                 "missing_credential", f"reviewer credential {env_var} is unavailable"
             )
         api_key = api_key.strip()
-        system_prompt = instructions(self.config)
+        system_prompt = api_instructions(self.config)
         user_payload = canonical(packet)
         schema = review_wire_schema()
 
