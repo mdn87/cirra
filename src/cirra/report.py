@@ -6,6 +6,7 @@ import re
 import uuid
 from pathlib import Path
 
+from cirra.config import API_REVIEWERS
 from cirra.domain import digest, utc_now
 from cirra.policy import verified_failure
 
@@ -205,6 +206,22 @@ def render_markdown(report, *, legacy_format=False):
         lines.append("Session usage, cost, and tool isolation are not verified by this report.")
     elif review["model"]["kind"] == "claude":
         lines.append("Automatic Claude Code review with tools and customizations disabled.")
+        lines.append(plain(review.get("cost_note", "Usage and cost unavailable.")))
+    elif review["model"]["kind"] in API_REVIEWERS:
+        executed_model = review["model"].get("resolved_model") or review["model"].get("model")
+        lines.append(
+            f"Automatic HTTPS API review ({plain(review['model']['kind'])}, "
+            f"model {plain(executed_model)}) with tools disabled."
+        )
+        skipped = review.get("skipped_tiers") or []
+        if skipped:
+            reasons = ", ".join(
+                f"{plain(item.get('kind'))}:{plain(item.get('reason'))}"
+                for item in skipped
+                if isinstance(item, dict)
+            )
+            if reasons:
+                lines.append(f"Fallback executed after pre-billing skip/refusal ({reasons}).")
         lines.append(plain(review.get("cost_note", "Usage and cost unavailable.")))
     else:
         lines.append("The offline reviewer returns fixture data, not an AI quality assessment.")

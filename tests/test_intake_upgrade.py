@@ -91,11 +91,11 @@ def test_old_and_new_origins_share_admission_and_replay_identity(policy_pair, tm
     assert b.queue.scan()[0][0]["id"] == accepted["job_id"]
 
 
-@pytest.mark.parametrize("change", ["model", "limit", "repository", "source"])
+@pytest.mark.parametrize("change", ["merge_gate", "limit", "repository", "source"])
 def test_intake_compatibility_refuses_unrelated_policy_changes(policy_pair, change):
     path, _, updated = policy_pair
-    if change == "model":
-        updated["reviewer"]["model"] = "a-different-model"
+    if change == "merge_gate":
+        updated["reviewer"]["merge_gate"] = {"branch": "main", "block_at": "high"}
     elif change == "limit":
         updated["limits"]["max_diff_bytes"] += 1
     elif change == "repository":
@@ -105,6 +105,26 @@ def test_intake_compatibility_refuses_unrelated_policy_changes(policy_pair, chan
     (path.parent / "policy.yaml").write_text(yaml.safe_dump(updated))
     with pytest.raises(CirraError):
         load_service(path)
+
+
+def test_intake_compatibility_allows_automatic_reviewer_backend_upgrades(policy_pair):
+    path, original, updated = policy_pair
+    updated["reviewer"] = {
+        "kind": "anthropic_api",
+        "endpoint": "https://api.anthropic.com/v1/messages",
+        "model": "claude-sonnet-5-5",
+        "fallbacks": [
+            {
+                "kind": "openai_api",
+                "endpoint": "https://api.openai.com/v1/responses",
+                "model": "gpt-5.4",
+            }
+        ],
+    }
+    (path.parent / "policy.yaml").write_text(yaml.safe_dump(updated))
+    upgraded = load_service(path)
+    assert upgraded.routes["test"].digest != original.routes["test"].digest
+    assert upgraded.routes["test"].intake_digest == original.routes["test"].digest
 
 
 def test_upgrade_plan_retains_original_identity_and_is_idempotent(policy_pair, monkeypatch):

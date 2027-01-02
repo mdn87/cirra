@@ -167,8 +167,11 @@ print(json.dumps({str(k):base64.b64encode(v).decode() for k,v in updates.items()
 
 
 def mac_runtime_manifests(p, files, *, installed):
-    """Keep the seven-ID native grant check intact. Run only its exact active subset."""
+    """Keep versioned native grant checks intact (v1=7 IDs; v2=9 IDs with worker API keys)."""
+    api_envs = {"CIRRA_ANTHROPIC_API_KEY", "CIRRA_OPENAI_API_KEY"}
     ids = set()
+    worker_envs = set()
+    non_worker_envs = set()
     for role in ("worker", "webhook", "witness"):
         original = p.wrapper.parent / f"cirra-{role}.manifest.json"
         if original.is_symlink() or not original.is_file():
@@ -176,6 +179,11 @@ def mac_runtime_manifests(p, files, *, installed):
         grant = json.loads(original.read_bytes())
         if grant["consumer"]["host"] != "intelmac" or grant["consumer"]["project"] != "cirra":
             raise ValueError("unexpected Mac grant consumer")
+        role_envs = {row["env"] for row in grant["secrets"]}
+        if role == "worker":
+            worker_envs = role_envs
+        else:
+            non_worker_envs.update(role_envs)
         ids.update(row["secret_id"] for row in grant["secrets"])
         if role == "witness":
             continue
@@ -198,7 +206,11 @@ def mac_runtime_manifests(p, files, *, installed):
                 raise ValueError("ambiguous Mac role manifest replacement")
             files[runtime] = projected
             files[unit] = raw.replace(str(original).encode(), str(runtime).encode())
-    if len(ids) != 7:
+    if not api_envs.isdisjoint(non_worker_envs):
+        raise ValueError("unexpected reviewer API key grant on non-worker role")
+    valid_v1 = len(ids) == 7 and api_envs.isdisjoint(worker_envs)
+    valid_v2 = len(ids) == 9 and api_envs <= worker_envs
+    if not (valid_v1 or valid_v2):
         raise ValueError("unexpected native Cirra grant set")
 
 

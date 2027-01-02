@@ -18,6 +18,7 @@ from cirra.audit_worker import (
     default_branch_head,
     request_audits,
 )
+from cirra.config import PROVIDER_CREDENTIALS
 from cirra.coordinator import review
 from cirra.domain import (
     CirraError,
@@ -41,7 +42,7 @@ from cirra.publish import (
     write_receipt,
 )
 from cirra.queue_format import activate
-from cirra.quorum import QuorumUnavailable
+from cirra.quorum import QuorumUnavailable, current_owner
 from cirra.report import export_report
 from cirra.review_gate import RequiredReviewCheck, merge_revision
 from cirra.store import Store
@@ -361,7 +362,33 @@ class Processor:
                 self.directory, route, data["change"], gate_transport, current_merge
             )
             gate.start()
-        report, reused = review(provider, route.policy, store)
+        allowed_api_envs = {
+            PROVIDER_CREDENTIALS[tier.kind]
+            for tier in route.policy.reviewer_chain
+            if tier.kind in PROVIDER_CREDENTIALS
+        }
+
+        if allowed_api_envs:
+
+            def reviewer_credential(name):
+                if name not in allowed_api_envs:
+                    raise CirraError("unexpected reviewer credential reference")
+                return self.credential(name)
+
+            def check_ownership():
+                owner = current_owner()
+                if owner is not None:
+                    owner.compare({}, {})
+
+            report, reused = review(
+                provider,
+                route.policy,
+                store,
+                credential=reviewer_credential,
+                ownership_check=check_ownership,
+            )
+        else:
+            report, reused = review(provider, route.policy, store)
         export_report(report, self.directory)
         failed_review = report["review"]["outcome"] != "succeeded"
         if failed_review and not gate:

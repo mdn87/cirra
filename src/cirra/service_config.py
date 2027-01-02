@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 
-from cirra.config import UniqueLoader, load_config
+from cirra.config import AUTOMATIC_REVIEWERS, PROVIDER_CREDENTIALS, UniqueLoader, load_config
 from cirra.domain import CirraError, digest, fields, number, require_github, string
 from cirra.github import repository_name
 from cirra.quorum import QuorumConfig
@@ -87,14 +87,21 @@ class ServiceConfig:
 
 
 def intake_policy_digest(item, directory, policy):
-    """Retain admission identity across an observer-pin-only rolling upgrade.
+    """Retain admission identity across observer-pin or automatic-reviewer execution upgrades.
 
-    The retained policy is operator-owned configuration. Every other policy
-    value must remain identical; route fields still participate in the digest.
+    The retained policy is operator-owned configuration. Repositories, CI mode,
+    limits, merge_gate settings, and audit settings must remain identical; route
+    fields still participate in the digest.
     """
     if "intake_policy" not in item:
         return policy.digest
     baseline = load_config(local_path(directory, item["intake_policy"]))
+    both_automatic = (
+        baseline.reviewer_kind in AUTOMATIC_REVIEWERS
+        and policy.reviewer_kind in AUTOMATIC_REVIEWERS
+    )
+    if not both_automatic and baseline.reviewer_kind != policy.reviewer_kind:
+        raise CirraError("intake compatibility requires compatible automatic reviewer policies")
     documents = []
     for path in (baseline.path, policy.path):
         data, _ = read_yaml(path)
@@ -105,9 +112,18 @@ def intake_policy_digest(item, directory, policy):
                 count += 1
         if count != 1:
             raise CirraError("intake compatibility requires one pinned observer check")
+        if both_automatic:
+            reviewer = dict(data["reviewer"])
+            reviewer["kind"] = "automatic-reviewer"
+            reviewer["endpoint"] = "automatic-reviewer-endpoint"
+            reviewer["model"] = "automatic-reviewer-model"
+            reviewer.pop("fallbacks", None)
+            data["reviewer"] = reviewer
         documents.append(data)
     if documents[0] != documents[1]:
-        raise CirraError("intake compatibility permits only an observer definition change")
+        raise CirraError(
+            "intake compatibility permits only observer pin or automatic reviewer execution changes"
+        )
     return baseline.digest
 
 
@@ -205,9 +221,9 @@ def service_document(path, data):
         if type(review_enabled) is not bool:
             raise CirraError("review_enabled must be a boolean")
         if identity not in policy.repositories or (
-            review_enabled and policy.reviewer_kind != "claude"
+            review_enabled and policy.reviewer_kind not in AUTOMATIC_REVIEWERS
         ):
-            raise CirraError("service route needs an allowlisted automatic Claude review policy")
+            raise CirraError("service route needs an allowlisted automatic review policy")
         if not isinstance(item["publisher"], dict):
             raise CirraError("publisher configuration must be an object")
         publisher = dict(item["publisher"])
@@ -243,14 +259,20 @@ def service_document(path, data):
             raise CirraError("branch CI requires unique branches and an observer")
         original_route = {key: value for key, value in item.items() if key != "intake_policy"}
         intake_policy = intake_policy_digest(item, path.parent, policy)
+        secret_env = env_name(item["webhook_secret_env"])
+        reader_env = env_name(item["reader_token_env"]) if item.get("reader_token_env") else None
+        reserved_reviewer_envs = set(PROVIDER_CREDENTIALS.values())
+        for candidate in (secret_env, reader_env, publisher["private_key_env"], witness_env):
+            if candidate in reserved_reviewer_envs:
+                raise CirraError("route credentials cannot reuse a reserved reviewer API key name")
         routes[name] = Route(
             name,
             provider,
             repository,
             repository_id,
             policy,
-            env_name(item["webhook_secret_env"]),
-            env_name(item["reader_token_env"]) if item.get("reader_token_env") else None,
+            secret_env,
+            reader_env,
             publisher,
             observer,
             witness_env,

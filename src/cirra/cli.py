@@ -10,7 +10,7 @@ from functools import partial
 from pathlib import Path
 
 from cirra import __version__, audit_cli, extensions, provenance, service_cli
-from cirra.config import load_config
+from cirra.config import API_REVIEWERS, PROVIDER_CREDENTIALS, load_config
 from cirra.coordinator import review
 from cirra.domain import CirraError, require_github
 from cirra.fixture import FixtureProvider
@@ -121,6 +121,11 @@ def main(argv=None):
         )
         if name == "review":
             collector_options(run)
+            run.add_argument(
+                "--allow-env-credentials",
+                action="store_true",
+                help="opt in to reading fixed reviewer API key env vars outside the worker",
+            )
         run.add_argument(
             "--config", type=Path, required=True, help="explicit trusted operator policy"
         )
@@ -299,7 +304,27 @@ def main(argv=None):
             elif args.command == "import-review":
                 report, reused = import_response(provider, config, store, args.run, args.response)
             else:
-                report, reused = review(provider, config, store, rereview=args.rereview)
+                reviewer_cred = None
+                if config.reviewer_kind in API_REVIEWERS:
+                    if not getattr(args, "allow_env_credentials", False):
+                        raise CirraError(
+                            "direct CLI API review requires --allow-env-credentials; "
+                            "production HA runs inside the worker"
+                        )
+                    allowed = {
+                        PROVIDER_CREDENTIALS[t.kind]
+                        for t in config.reviewer_chain
+                        if t.kind in PROVIDER_CREDENTIALS
+                    }
+
+                    def reviewer_cred(name):
+                        if name not in allowed:
+                            raise CirraError("unexpected reviewer credential reference")
+                        return token_from(name)
+
+                report, reused = review(
+                    provider, config, store, rereview=args.rereview, credential=reviewer_cred
+                )
             paths = export_report(report, args.state_dir)
             print(
                 json.dumps(
