@@ -733,6 +733,19 @@ def _archive_matches_authority(archive, current):
     return True
 
 
+def _needs_standby_epoch_sync(selected, current):
+    """Return True when standby state is from an older tenure/epoch than active quorum."""
+    if current is None or current["target"] is not None:
+        return False
+    try:
+        local = json.loads((selected / "data-authority.json").read_bytes())
+    except (FileNotFoundError, OSError, ValueError):
+        return True
+    if not isinstance(local, dict):
+        return True
+    return local.get("host") != current["host"] or local.get("epoch") != current["epoch"]
+
+
 def _receipt_mtime(archive):
     metadata = archive.with_name(archive.name + ".receipt.json")
     try:
@@ -853,6 +866,7 @@ def run_worker(config, directory, process, *, once=False, stopped=None):
                                             policy.recovery_archive,
                                         )
                                     if selector.resolve(strict=True) != selected:
+                                        pacer.invalidate()
                                         continue
                                 except (CirraError, OSError, ValueError) as exc:
                                     print(
@@ -897,6 +911,44 @@ def run_worker(config, directory, process, *, once=False, stopped=None):
                 if once:
                     raise QuorumUnavailable("another worker owns this cluster")
                 advertiser.tick(authority, selected, selector)
+                current_auth = authority._current(shared.quorum)
+                if (
+                    policy.recovery_archive
+                    and authority.expected_donor() is not None
+                    and _needs_standby_epoch_sync(selected, current_auth)
+                ):
+                    receipt_mtime = _receipt_mtime(policy.recovery_archive)
+                    if receipt_mtime is not None:
+                        if receipt_mtime != last_receipt_mtime:
+                            last_receipt_mtime = receipt_mtime
+                            next_restore = 0
+                        if time.monotonic() >= next_restore and _archive_matches_authority(
+                            policy.recovery_archive, current_auth
+                        ):
+                            next_restore = time.monotonic() + 30
+                            try:
+                                with advertiser.keeping_alive():
+                                    install(
+                                        config,
+                                        selector,
+                                        process.credential,
+                                        policy.recovery_archive,
+                                    )
+                                if selector.resolve(strict=True) != selected:
+                                    pacer.invalidate()
+                                    continue
+                            except (CirraError, OSError, ValueError) as exc:
+                                print(
+                                    json.dumps(
+                                        {
+                                            "level": "warning",
+                                            "operation": "install_private_restore",
+                                            "type": type(exc).__name__,
+                                            "observed_at": utc_now(),
+                                        }
+                                    ),
+                                    flush=True,
+                                )
                 pacer.emit(queue, state="standby")
             except QuorumUnavailable:
                 if once:
